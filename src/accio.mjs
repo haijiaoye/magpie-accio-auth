@@ -456,12 +456,14 @@ const slugOf = (name) => {
 
 /**
  * 远端目录条目归一（DSH `normalizeAccioModel` 同口径）：
- * `visible !== true` 剔除；`reasoningEfforts` 可能是 null（38 条里 31 条）——
+ * `visible !== true` 剔除；`locked` 非空剔除（套餐不够、客户端里显示「已锁定」
+ * 的模型，选中后上行会直接报错）；`reasoningEfforts` 可能是 null（38 条里 31 条）——
  * 与空数组同样表达为「无档位」；`defaultReasoningEffort` 可单独存在（单档）。
  */
 export function normalizeModel(raw) {
   if (raw === null || typeof raw !== 'object') return undefined
   if (raw.visible !== true) return undefined
+  if (raw.locked !== null && raw.locked !== undefined) return undefined
   const modelCode = typeof raw.modelCode === 'string' ? raw.modelCode : ''
   if (modelCode === '') return undefined
   const displayName = typeof raw.modelDisplayName === 'string' ? raw.modelDisplayName : ''
@@ -1111,7 +1113,9 @@ async function chat(credential, { body: openaiBody, signal, renew }) {
   const wireModel = codeOf(slug, credential)
   const { contents, systemInstruction } = serializeMessages(Array.isArray(openaiBody?.messages) ? openaiBody.messages : [])
   const tools = toAccioTools(Array.isArray(openaiBody?.tools) ? openaiBody.tools : [])
-  const requestedMax = Number(openaiBody?.max_tokens)
+  // ⚠️ 两套名字都要读：新版 OpenAI 客户端只发 `max_completion_tokens`，
+  //    只看 `max_tokens` 会把它们的上限当成没设置，一律按默认值发。
+  const requestedMax = Number(openaiBody?.max_tokens ?? openaiBody?.max_completion_tokens)
   const maxOutputTokens = Number.isSafeInteger(requestedMax) && requestedMax > 0
     ? requestedMax
     : DEFAULT_MAX_OUTPUT

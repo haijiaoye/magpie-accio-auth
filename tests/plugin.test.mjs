@@ -277,3 +277,39 @@ test('模型输出上限不再是 8192（推理模型会把 8192 全花在思考
     }
   }
 })
+
+const captureChat = async (extra) => {
+  const slot = { type: 'oauth', access: 'a', refresh: 'r', expires: Date.now() + 3_600_000 }
+  authFile({ accio: slot })
+  const sent = []
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    sent.push(JSON.parse(String(init.body ?? '{}')))
+    return new Response('data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n', {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  }
+  try {
+    const plugin = await hook()
+    const opts = await plugin.auth.loader(async () => slot)
+    await opts.fetch('https://accio.invalid/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'accio/qwen-3-8-max', messages: [{ role: 'user', content: 'hi' }], ...extra }),
+    })
+  } finally {
+    globalThis.fetch = realFetch
+  }
+  return sent
+}
+
+test('聊天请求读 max_completion_tokens（新版客户端只发这个名字）', async () => {
+  const sent = await captureChat({ max_completion_tokens: 32_000 })
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].max_output_tokens, 32_000)
+})
+
+test('聊天请求不带长度时用 65536，而不是 8192', async () => {
+  const sent = await captureChat({})
+  assert.equal(sent[0].max_output_tokens, 65_536)
+})
