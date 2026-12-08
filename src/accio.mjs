@@ -1350,7 +1350,7 @@ const imageRequestOf = (body) => {
  * 生视频：从画视频请求里取提示词，提交后轮询到 `videoUrl`。
  * magpie 视频任务等 20 秒就回 id，这里等短一点（默认 90 秒），超时就把 taskId 交回去。
  */
-async function chatVideo(credential, { body, signal, waitMs = 90_000 }) {
+async function chatVideo(credential, { body, signal, waitMs = Number(process.env.MAGPIE_ACCIO_VIDEO_WAIT_MS ?? 600_000) }) {
   const { prompt } = imageRequestOf(body)
   const tier = VIDEO_MODELS[String(body?.model)] !== undefined ? String(body?.model) : 'video_standard'
   const seconds = Number(body?.seconds ?? body?.duration)
@@ -1367,8 +1367,14 @@ async function chatVideo(credential, { body, signal, waitMs = 90_000 }) {
   const deadline = Date.now() + waitMs
   let last = { status: 'PENDING' }
   while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 5_000))
-    last = await queryVideo(credential, started.taskId, { signal })
+    if (signal?.aborted === true) break
+    await new Promise((resolve) => setTimeout(resolve, 8_000))
+    try {
+      last = await queryVideo(credential, started.taskId, { signal })
+    } catch (error) {
+      // 单次查询失败不算任务失败：继续等，直到超时把 taskId 交回去。
+      debugLog(`video poll failed: ${error?.message ?? error}`)
+    }
     if (last.done || last.failed) break
   }
   const id = `chatcmpl-accio-${Date.now().toString(36)}`
