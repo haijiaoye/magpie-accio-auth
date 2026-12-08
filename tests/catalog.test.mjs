@@ -126,3 +126,20 @@ test('画图请求的 prompt 在顶层（magpie /v1/images 的形状）', async 
     globalThis.fetch = real
   }
 })
+
+test('loader 收到 /v1/images/generations 时回 OpenAI 图片格式', async () => {
+  const { AccioPlugin } = await import('../index.mjs')
+  process.env.MAGPIE_AUTH_PATH = '/tmp/empty-auth.json'
+  const real = globalThis.fetch
+  globalThis.fetch = async () => new Response('data:{"content":{"parts":[{"inline_data":{"mime_type":"image/png","data":"aGk="}}]}}\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  try {
+    const plugin = await AccioPlugin({ client: { auth: { set: async () => ({ data: true }) }, tui: { showToast: async () => ({ data: true }) }, app: { log: async () => ({ data: true }) } } })
+    const opts = await plugin.auth.loader(async () => ({ type: 'oauth', access: 'a', refresh: 'r', expires: Date.now() + 3_600_000 }))
+    const res = await opts.fetch('https://accio.invalid/v1/images/generations', { method: 'POST', body: JSON.stringify({ model: 'accio/image-standard', prompt: 'a red apple', size: '1024x1024' }) })
+    const json = await res.json()
+    assert.equal(json.error, undefined, JSON.stringify(json).slice(0, 300))
+    assert.equal(json.data[0].b64_json, 'aGk=')
+  } finally {
+    globalThis.fetch = real
+  }
+})

@@ -539,6 +539,22 @@ function makePlugin({
               )
             }
             try {
+              // ⚠️ magpie 把 `/v1/images/generations`、`/v1/videos` **原样**转到插件
+              //    的 loader —— 这些请求不是 chat 形状（顶层 prompt），要单独接。
+              const rawUrl = typeof request === 'string' ? request : (request?.url ?? '')
+              const path = new URL(String(rawUrl) === '' ? 'http://accio.invalid/' : String(rawUrl), 'http://accio.invalid/').pathname
+              if (path.includes('/images/')) {
+                const images = await channel.generateImage(credential, {
+                  prompt: typeof body?.prompt === 'string' ? body.prompt : '',
+                  model: /pro|ultra/.test(model) ? 'pro' : 'standard',
+                  size: typeof body?.size === 'string' ? body.size : undefined,
+                  signal: init?.signal,
+                })
+                return Response.json({
+                  created: Math.floor(Date.now() / 1000),
+                  data: images.map((image) => ({ b64_json: image.b64, ...(image.mime !== 'image/png' ? { mime_type: image.mime } : {}) })),
+                })
+              }
               return await channel.chat(credential, {
                 body: { ...body, model },
                 signal: init?.signal,
