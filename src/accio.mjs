@@ -81,6 +81,8 @@ const APP_KEY = 'OneChat'
 const APP_VERSION = '0.34.4'
 
 const REQUEST_TIMEOUT_MS = 30_000
+/** 生图 / 生视频单次请求的超时（上游出图常要 1 分钟以上）。 */
+const MEDIA_TIMEOUT_MS = 300_000
 const LOGIN_TIMEOUT_MS = 600_000
 /** 临期提前量（对齐本插件其它渠道的 10 分钟口径；DSH 是到点才续）。 */
 const EXPIRY_LEAD_MS = 10 * 60 * 1000
@@ -564,6 +566,26 @@ async function catalog(credential) {
       options: {},
       headers: {},
       variants: variantsOf(entry),
+      status: 'active',
+      release_date: '',
+    }
+  }
+  for (const media of MEDIA_MODELS) {
+    models[media.id] = {
+      name: media.name,
+      limit: { context: 4096, output: media.media === 'image' ? 1 : 1 },
+      tool_call: false,
+      capabilities: {
+        temperature: false,
+        reasoning: false,
+        attachment: media.media === 'video',
+        toolcall: false,
+        input: { text: true, image: media.media === 'video', audio: false, video: false, pdf: false },
+        output: { text: false, image: media.media === 'image', audio: false, video: media.media === 'video', pdf: false },
+      },
+      options: {},
+      headers: {},
+      variants: {},
       status: 'active',
       release_date: '',
     }
@@ -1056,6 +1078,195 @@ export async function* accioSseToOpenAi(body, { model, signal } = {}) {
   yield* finalize()
 }
 
+// ── 生图 / 生视频 ────────────────────────────────────────────────────────
+//
+// 两条链路都是在网关的**另一组端点**上（不在模型目录里，目录里的 `1Helix-*`
+// 只标了 `visible:false`，选中会 505），实测 2026-12：
+//
+//   · 生图：还是 `POST /api/adk/llm/generateContent`，但上行要带
+//     `generation_config.response_modalities: ['TEXT','IMAGE']`，模型名用
+//     `gpt-image-2` / `gemini-3.1-flash-image` / `gemini-3-pro-image`。
+//     图片以 `content.parts[].inline_data.{mime_type,data}` 回（base64）。
+//     档位 → 模型与客户端一致（VM:LegacyLlmProvider）：
+//       auto/simple → gpt-image-2      （失败回退 gemini-3.1-flash-image）
+//       standard    → gemini-3.1-flash-image
+//       pro/ultra   → gemini-3-pro-image
+//   · 生视频：`/api/video/model/route` 决策真实模型 → `/api/video/generate`
+//     提交异步任务 → `/api/video/query` 轮询 `videoUrl`。
+//
+// ⚠️ 这两组端点 token 都在 **body**（`token` / `accessToken`），且**不要**带
+//    `?teamId=`（额度端点才需要）；商户空间只带 `x-team-id` 头。
+
+/** 生图档位 → 网关模型名（与客户端 `R(taskType)` 一致）。 */
+export const IMAGE_MODELS = {
+  auto: { model: 'gpt-image-2', name: '图片 · Auto (GPT Image 2)', fallback: 'gemini-3.1-flash-image' },
+  standard: { model: 'gpt-image-2', name: '图片 · Standard (GPT Image 2)', fallback: 'gemini-3.1-flash-image' },
+  pro: { model: 'gemini-3-pro-image', name: '图片 · Pro (Gemini 3 Pro Image)' },
+  ultra: { model: 'gemini-3-pro-image', name: '图片 · Ultra (Gemini 3 Pro Image)' },
+}
+
+/** 生视频档位 → 目录里的 mediaModelCode（`/api/media/catalog` 同口径）。 */
+export const VIDEO_MODELS = {
+  video_auto: { code: 'video_auto', name: '视频 · Auto' },
+  video_standard: { code: 'video_standard', name: '视频 · Standard' },
+  video_pro: { code: 'video_pro', name: '视频 · Pro' },
+  video_ultra: { code: 'video_ultra', name: '视频 · Ultra' },
+}
+
+const jsonHeaders = (credential, accept = 'application/json') => ({
+  'Content-Type': 'application/json',
+  Accept: accept,
+  utdid: utdidOf(),
+  version: APP_VERSION,
+  appKey: APP_KEY,
+  ...siteHeadersOf(credential),
+  ...teamHeadersOf(credential),
+})
+
+/** 生图：一次返回全部图片（base64）。`aspect` 形如 `1:1`；`size` 形如 `1024x1024`。 */
+export async function generateImage(credential, { prompt, model = 'auto', aspect, size, signal }) {
+  if (typeof prompt !== 'string' || prompt.trim() === '') throw new Error('accio: 生图需要 prompt')
+  const tier = IMAGE_MODELS[String(model)] === undefined ? IMAGE_MODELS.auto : IMAGE_MODELS[String(model)]
+  const imageConfig = {}
+  if (typeof aspect === 'string' && aspect !== '') imageConfig.aspect_ratio = aspect
+  if (typeof size === 'string' && /^\d+x\d+$/.test(size)) {
+    const [w, h] = size.split('x').map(Number)
+    imageConfig.image_size = Math.max(w, h) >= 1536 ? '2K' : '1K'
+  }
+  if (imageConfig.image_size === undefined) imageConfig.image_size = '1K'
+
+  const once = async (wire) => {
+    const requestId = requestIdOf()
+    const payload = {
+      model: wire,
+      empid: '',
+      tenant: '',
+      iai_tag: '',
+      request_id: requestId,
+      user_request_id: requestId,
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generation_config: { response_modalities: ['TEXT', 'IMAGE'], ...(Object.keys(imageConfig).length > 0 ? { image_config: imageConfig } : {}) },
+      token: credential.access_token,
+      message_id: messageIdOf(requestId),
+      incremental: true,
+      properties: { normalized_response: 'true' },
+    }
+    const res = await fetchWithRetry(
+      () => fetch(`${GATEWAY}${LLM_PATH}?sg_k=${sgKOf(requestId)}`, {
+        method: 'POST',
+        headers: { ...jsonHeaders(credential, 'text/event-stream'), Accept: 'text/event-stream' },
+        body: JSON.stringify(payload),
+        signal: signal ?? AbortSignal.timeout(MEDIA_TIMEOUT_MS),
+      }),
+      signal,
+    )
+    if (!res.ok) throw new Error(`accio: 生图 HTTP ${res.status}`)
+    const text = await res.text()
+    const images = []
+    const texts = []
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('data:')) continue
+      const body = line.slice(5).trim()
+      if (body === '' || body === '[DONE]') continue
+      let frame
+      try { frame = JSON.parse(body) } catch { continue }
+      if (isErrorFrame(frame)) {
+        const code = String(frame.error_code ?? frame.errorCode ?? '')
+        throw new Error(`accio: 生图失败（${code} ${frame.error_message ?? frame.errorMessage ?? ''}）`.trim())
+      }
+      for (const part of frame.content?.parts ?? []) {
+        const inline = part.inline_data ?? part.inlineData
+        if (inline !== null && typeof inline === 'object' && typeof (inline.data ?? inline.data) === 'string') {
+          images.push({ mime: inline.mime_type ?? inline.mimeType ?? 'image/png', b64: inline.data })
+        } else if (typeof part.text === 'string' && part.text !== '' && part.thought !== true) {
+          texts.push(part.text)
+        }
+      }
+    }
+    return { images, texts }
+  }
+
+  let out = await once(tier.model)
+  if (out.images.length === 0 && typeof tier.fallback === 'string') {
+    out = await once(tier.fallback)
+  }
+  if (out.images.length === 0) {
+    throw new Error(`accio: 模型没有出图（${out.texts.join(' ').slice(0, 200) || '空响应'}）`)
+  }
+  return out.images
+}
+
+/** 生视频：先 route 决策模型，再提交任务。返回 `{taskId, model}`。 */
+export async function submitVideo(credential, { prompt, mode = 't2v', tier = 'video_auto', duration, resolution, ratio, imageUrls, signal }) {
+  if (typeof prompt !== 'string' || prompt.trim() === '') throw new Error('accio: 生视频需要 prompt')
+  const mediaModelCode = VIDEO_MODELS[String(tier)]?.code ?? 'video_auto'
+  const post = async (path, body) => {
+    const res = await fetchWithRetry(
+      () => fetch(`${GATEWAY}${path}`, {
+        method: 'POST',
+        headers: jsonHeaders(credential),
+        body: JSON.stringify({ accessToken: credential.access_token, token: credential.access_token, ...body }),
+        signal: signal ?? AbortSignal.timeout(MEDIA_TIMEOUT_MS),
+      }),
+      signal,
+    )
+    const text = await res.text()
+    let data
+    try { data = JSON.parse(text) } catch { throw new Error(`accio: 视频接口返回非 JSON（HTTP ${res.status}）`) }
+    if (data?.success !== true) throw new Error(`accio: 视频接口失败（${data?.code ?? res.status} ${data?.error ?? data?.message ?? ''}）`.trim())
+    return data.data
+  }
+  const decision = await post('/api/video/model/route', {
+    mediaModelCode, mode,
+    ...(duration !== undefined ? { duration } : {}),
+    ...(resolution !== undefined ? { resolution } : {}),
+    ...(ratio !== undefined ? { ratio } : {}),
+  })
+  const body = {
+    model: decision.model,
+    mediaModelCode,
+    mode,
+    prompt,
+    ...(duration !== undefined ? { duration } : {}),
+    ...(resolution !== undefined ? { resolution } : {}),
+    ...(ratio !== undefined ? { ratio } : {}),
+    ...(Array.isArray(imageUrls) && imageUrls.length > 0 ? { image_urls: imageUrls, image_url: imageUrls[0] } : {}),
+    catalog: {
+      mediaModelCode, mode, model: decision.model,
+      originalSpecifications: { resolution: decision.resolution, ratio: decision.ratio, duration: decision.duration },
+      decision,
+      requestId: randomUUID(),
+      skipCreditPrecheck: decision?.modePolicy?.skipCreditPrecheck === true,
+      supportsEstimate: decision?.modePolicy?.supportsEstimate === true,
+      ratioIgnored: false,
+      firstFrameStrategy: 'mediaList',
+    },
+  }
+  const started = await post('/api/video/generate', body)
+  if (typeof started?.taskId !== 'string' || started.taskId === '') throw new Error('accio: 视频任务没有返回 taskId')
+  return { taskId: started.taskId, model: decision.model }
+}
+
+/** 查视频任务：`{status, videoUrl, error}`（状态原样给上游的 taskStatus）。 */
+export async function queryVideo(credential, taskId, { signal } = {}) {
+  const res = await fetchWithRetry(
+    () => fetch(`${GATEWAY}/api/video/query`, {
+      method: 'POST',
+      headers: jsonHeaders(credential),
+      body: JSON.stringify({ accessToken: credential.access_token, token: credential.access_token, taskId }),
+      signal: signal ?? AbortSignal.timeout(MEDIA_TIMEOUT_MS),
+    }),
+    signal,
+  )
+  const data = await res.json().catch(() => undefined)
+  if (data?.success !== true) throw new Error(`accio: 查询视频任务失败（${data?.code ?? res.status}）`)
+  const task = data.data ?? {}
+  const status = String(task.taskStatus ?? task.status ?? 'UNKNOWN')
+  const url = typeof task.videoUrl === 'string' && task.videoUrl !== '' ? task.videoUrl : undefined
+  const failed = /FAIL|ERROR|CANCEL/i.test(status)
+  return { status, url, done: url !== undefined || /SUCCESS|SUCCEED|COMPLETE/i.test(status), failed, error: task.errorMessage ?? undefined }
+}
+
 // ── chat ────────────────────────────────────────────────────────────────
 
 function sseResponse(generator) {
@@ -1108,7 +1319,104 @@ function deniedResponse(status, detail) {
   )
 }
 
+/** magpie 的画图 / 画视频请求都靠 `modalities.output` 标出来。 */
+const outputKindsOf = (body) => {
+  const out = body?.modalities?.output ?? body?.modalities?.response
+  return Array.isArray(out) ? out.map((m) => String(m).toLowerCase()) : []
+}
+const asksForImage = (body) => outputKindsOf(body).some((m) => m.includes('image'))
+const asksForVideo = (body) => outputKindsOf(body).some((m) => m.includes('video'))
+
+/** 从 OpenAI 画图请求里取提示词与尺寸。 */
+const imageRequestOf = (body) => {
+  const fromMessages = Array.isArray(body?.messages)
+    ? body.messages.filter((m) => m?.role === 'user').map((m) => {
+      if (typeof m.content === 'string') return m.content
+      if (Array.isArray(m.content)) return m.content.filter((b) => typeof b?.text === 'string').map((b) => b.text).join('\n')
+      return ''
+    }).join('\n').trim()
+    : ''
+  const size = typeof body?.size === 'string' ? body.size : undefined
+  const aspect = typeof body?.aspect_ratio === 'string' ? body.aspect_ratio : undefined
+  return { prompt: fromMessages, size, aspect }
+}
+
+/**
+ * 生视频：从画视频请求里取提示词，提交后轮询到 `videoUrl`。
+ * magpie 视频任务等 20 秒就回 id，这里等短一点（默认 90 秒），超时就把 taskId 交回去。
+ */
+async function chatVideo(credential, { body, signal, waitMs = 90_000 }) {
+  const { prompt } = imageRequestOf(body)
+  const tier = typeof body?.model === 'string' && body.model.includes('ultra')
+    ? 'video_ultra'
+    : typeof body?.model === 'string' && body.model.includes('pro') ? 'video_pro' : 'video_standard'
+  const seconds = Number(body?.seconds ?? body?.duration)
+  const size = typeof body?.size === 'string' ? body.size : ''
+  const ratio = /^\d+:\d+$/.test(size) ? size : undefined
+  const started = await submitVideo(credential, {
+    prompt,
+    mode: 't2v',
+    tier,
+    ...(Number.isFinite(seconds) && seconds > 0 ? { duration: Math.max(4, Math.min(15, Math.round(seconds))) } : {}),
+    ...(ratio !== undefined ? { ratio } : {}),
+    signal,
+  })
+  const deadline = Date.now() + waitMs
+  let last = { status: 'PENDING' }
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5_000))
+    last = await queryVideo(credential, started.taskId, { signal })
+    if (last.done || last.failed) break
+  }
+  const id = `chatcmpl-accio-${Date.now().toString(36)}`
+  const created = Math.floor(Date.now() / 1000)
+  const text = last.url !== undefined
+    ? `视频已生成：${last.url}`
+    : last.failed
+      ? `视频生成失败：${last.error ?? last.status}`
+      : `视频任务已提交（taskId ${started.taskId}，状态 ${last.status}），生成完成后在 Accio 客户端或任务列表查看。`
+  return Response.json({
+    id,
+    object: 'chat.completion',
+    created,
+    model: typeof body?.model === 'string' ? body.model : tier,
+    choices: [{ index: 0, message: { role: 'assistant', content: text, ...(last.url !== undefined ? { video_url: last.url } : {}) }, finish_reason: 'stop' }],
+  })
+}
+
+/**
+ * 出图：调 `generateImage` 后回一个 chat.completion，图片放
+ * `choices[0].message.images[].image_url.url`（data URL）—— magpie 读这个字段取图，
+ * 正文同时带一句说明，给不支持图片字段的客户端兜底。
+ */
+async function chatImage(credential, { body, signal }) {
+  const { prompt, size, aspect } = imageRequestOf(body)
+  const tier = typeof body?.model === 'string' && body.model.includes('ultra')
+    ? 'ultra'
+    : typeof body?.model === 'string' && body.model.includes('pro') ? 'pro' : 'standard'
+  const images = await generateImage(credential, { prompt, model: tier, size, aspect, signal })
+  const id = `chatcmpl-accio-${Date.now().toString(36)}`
+  const created = Math.floor(Date.now() / 1000)
+  return Response.json({
+    id,
+    object: 'chat.completion',
+    created,
+    model: typeof body?.model === 'string' ? body.model : 'image_standard',
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: `已生成 ${images.length} 张图片。`,
+        images: images.map((image) => ({ type: 'image_url', image_url: { url: `data:${image.mime};base64,${image.b64}` } })),
+      },
+      finish_reason: 'stop',
+    }],
+  })
+}
+
 async function chat(credential, { body: openaiBody, signal, renew }) {
+  if (asksForVideo(openaiBody)) return chatVideo(credential, { body: openaiBody, signal })
+  if (asksForImage(openaiBody)) return chatImage(credential, { body: openaiBody, signal })
   const slug = String(openaiBody?.model ?? '')
   const wireModel = codeOf(slug, credential)
   const { contents, systemInstruction } = serializeMessages(Array.isArray(openaiBody?.messages) ? openaiBody.messages : [])
@@ -1350,6 +1658,21 @@ const modelsOf = (table) => Object.fromEntries(table.map((m) => [slugOf(m.name) 
   tool_call: true,
 }]))
 
+/** 媒体档位的兜底条目（未登录时也把画图 / 画视频入口列出来）。 */
+const mediaModelsOf = () => Object.fromEntries(MEDIA_MODELS.map((media) => [media.id, {
+  name: media.name,
+  limit: { context: 4096, output: 1 },
+  tool_call: false,
+  capabilities: {
+    temperature: false,
+    reasoning: false,
+    attachment: media.media === 'video',
+    toolcall: false,
+    input: { text: true, image: media.media === 'video', audio: false, video: false, pdf: false },
+    output: { text: false, image: media.media === 'image', audio: false, video: media.media === 'video', pdf: false },
+  },
+}]))
+
 /**
  * 造一条渠道。
  *
@@ -1357,12 +1680,30 @@ const modelsOf = (table) => Object.fromEntries(table.map((m) => [slugOf(m.name) 
  * 各自额度），差别只在 `region` —— 它决定登录站点、`x-package-region` 头，
  * 以及目录/映射表。区域也随凭据走，所以续期、空间切换都不会串。
  */
+/**
+ * 媒体档位（画图 / 画视频）也作为模型列出来 —— magpie 只会把目录里声明了
+ * `output.image` / `output.video` 的模型给出图、出视频入口。
+ *
+ * ⚠️ 这些不是对话模型：`code` 是档位（`image_standard` 之类），上行由
+ * `chatImage` / `chatVideo` 换成网关模型名，**不要**塞进 slug→modelCode 索引。
+ */
+export const MEDIA_MODELS = [
+  { id: 'image-auto', name: IMAGE_MODELS.auto.name, media: 'image', tier: 'auto' },
+  { id: 'image-standard', name: IMAGE_MODELS.standard.name, media: 'image', tier: 'standard' },
+  { id: 'image-pro', name: IMAGE_MODELS.pro.name, media: 'image', tier: 'pro' },
+  { id: 'image-ultra', name: IMAGE_MODELS.ultra.name, media: 'image', tier: 'ultra' },
+  { id: 'video-auto', name: VIDEO_MODELS.video_auto.name, media: 'video', tier: 'video_auto' },
+  { id: 'video-standard', name: VIDEO_MODELS.video_standard.name, media: 'video', tier: 'video_standard' },
+  { id: 'video-pro', name: VIDEO_MODELS.video_pro.name, media: 'video', tier: 'video_pro' },
+  { id: 'video-ultra', name: VIDEO_MODELS.video_ultra.name, media: 'video', tier: 'video_ultra' },
+]
+
 function makeChannel({ id, displayName, site, fallbackTable }) {
   return {
     id,
     displayName,
     site,
-    fallbackModels: modelsOf(fallbackTable),
+    fallbackModels: { ...modelsOf(fallbackTable), ...mediaModelsOf() },
     beginLogin: (openBrowser) => beginLogin({ site, openBrowser }),
     refresh: refreshCredential,
     expired,
@@ -1373,6 +1714,10 @@ function makeChannel({ id, displayName, site, fallbackTable }) {
     /** 空间（个人/商户）列表与标签 —— 聚合层据此渲染切换入口。 */
     listTeams,
     spaceLabelOf,
+    /** 生图 / 生视频（`mediaCatalog` 给的档位直接传进来）。 */
+    generateImage,
+    submitVideo,
+    queryVideo,
   }
 }
 

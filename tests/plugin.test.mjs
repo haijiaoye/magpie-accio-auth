@@ -269,10 +269,12 @@ test('国际版未登录时同样返回 401', async () => {
   assert.equal(response.status, 401)
 })
 
-test('模型输出上限不再是 8192（推理模型会把 8192 全花在思考上）', async () => {
+test('对话模型的输出上限不再是 8192（推理模型会把 8192 全花在思考上）', async () => {
   for (const plugin of [await hook(), await globalHook()]) {
     const models = await plugin.provider.models({ models: {} }, {})
     for (const [id, model] of Object.entries(models)) {
+      if (model.capabilities?.output?.image === true) continue
+      if (model.capabilities?.output?.video === true) continue
       assert.equal(model.limit.output, 65_536, id)
     }
   }
