@@ -1347,9 +1347,7 @@ const imageRequestOf = (body) => {
  */
 async function chatVideo(credential, { body, signal, waitMs = 90_000 }) {
   const { prompt } = imageRequestOf(body)
-  const tier = typeof body?.model === 'string' && body.model.includes('ultra')
-    ? 'video_ultra'
-    : typeof body?.model === 'string' && body.model.includes('pro') ? 'video_pro' : 'video_standard'
+  const tier = VIDEO_MODELS[String(body?.model)] !== undefined ? String(body?.model) : 'video_standard'
   const seconds = Number(body?.seconds ?? body?.duration)
   const size = typeof body?.size === 'string' ? body.size : ''
   const ratio = /^\d+:\d+$/.test(size) ? size : undefined
@@ -1391,9 +1389,7 @@ async function chatVideo(credential, { body, signal, waitMs = 90_000 }) {
  */
 async function chatImage(credential, { body, signal }) {
   const { prompt, size, aspect } = imageRequestOf(body)
-  const tier = typeof body?.model === 'string' && body.model.includes('ultra')
-    ? 'ultra'
-    : typeof body?.model === 'string' && body.model.includes('pro') ? 'pro' : 'standard'
+  const tier = IMAGE_MODELS[String(body?.model)] !== undefined ? String(body?.model) : 'standard'
   const images = await generateImage(credential, { prompt, model: tier, size, aspect, signal })
   const id = `chatcmpl-accio-${Date.now().toString(36)}`
   const created = Math.floor(Date.now() / 1000)
@@ -1415,9 +1411,15 @@ async function chatImage(credential, { body, signal }) {
 }
 
 async function chat(credential, { body: openaiBody, signal, renew }) {
+  // magpie 的 `/v1/images/generations`、`/v1/videos` 只带 model，不带 modalities ——
+  // 先按模型 id 认，再按 modalities 兜底（有些客户端走 chat 的形状）。
+  const mediaSlug = String(openaiBody?.model ?? '')
+  const mediaTier = MEDIA_MODELS.find((m) => m.id === mediaSlug || slugOf(mediaSlug) === m.id)
+  if (mediaTier?.media === 'video') return chatVideo(credential, { body: { ...openaiBody, model: mediaTier.tier }, signal })
+  if (mediaTier?.media === 'image') return chatImage(credential, { body: { ...openaiBody, model: mediaTier.tier }, signal })
   if (asksForVideo(openaiBody)) return chatVideo(credential, { body: openaiBody, signal })
   if (asksForImage(openaiBody)) return chatImage(credential, { body: openaiBody, signal })
-  const slug = String(openaiBody?.model ?? '')
+  const slug = mediaSlug
   const wireModel = codeOf(slug, credential)
   const { contents, systemInstruction } = serializeMessages(Array.isArray(openaiBody?.messages) ? openaiBody.messages : [])
   const tools = toAccioTools(Array.isArray(openaiBody?.tools) ? openaiBody.tools : [])

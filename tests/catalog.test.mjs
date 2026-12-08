@@ -74,3 +74,35 @@ test('目录里媒体模型声明 output.image / output.video，对话模型不�
   assert.equal(models['video-standard'].capabilities.output.video, true)
   assert.equal(models['kimi-k2-6']?.capabilities?.output?.image ?? false, false)
 })
+
+test('按模型 id 认出画图 / 画视频档位（magpie 的 /v1/images 只带 model）', async () => {
+  const { accioChannel } = await import('../src/accio.mjs')
+  const real = globalThis.fetch
+  const bodies = []
+  globalThis.fetch = async (url, init = {}) => {
+    const body = JSON.parse(String(init.body ?? '{}'))
+    bodies.push({ url: String(url), body })
+    if (String(url).includes('/api/adk/llm/generateContent')) {
+      return new Response('data:{"content":{"parts":[{"inline_data":{"mime_type":"image/png","data":"aGk="}}]}}\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    if (String(url).includes('/api/video/model/route')) {
+      return Response.json({ success: true, data: { model: 'MiniMax-H3', resolution: '768P', ratio: '9:16', duration: 4, modePolicy: {} } })
+    }
+    if (String(url).includes('/api/video/generate')) return Response.json({ success: true, data: { taskId: 't1' } })
+    if (String(url).includes('/api/video/query')) return Response.json({ success: true, data: { taskStatus: 'SUCCESS', videoUrl: 'https://cdn/x.mp4' } })
+    return Response.json({})
+  }
+  try {
+    const cred = { access_token: 'a', region: 'global' }
+    const image = await accioChannel.chat(cred, { body: { model: 'image-standard', messages: [{ role: 'user', content: 'an apple' }] } })
+    const imageBody = await image.json()
+    assert.equal(imageBody.choices[0].message.images.length, 1)
+    assert.ok(bodies[0].body.generation_config.response_modalities.includes('IMAGE'))
+
+    const video = await accioChannel.chat(cred, { body: { model: 'video-standard', messages: [{ role: 'user', content: 'a boat' }] } })
+    const videoBody = await video.json()
+    assert.match(videoBody.choices[0].message.content, /mp4/)
+  } finally {
+    globalThis.fetch = real
+  }
+})
