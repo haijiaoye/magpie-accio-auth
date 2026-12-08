@@ -1408,7 +1408,10 @@ async function chatImage(credential, { body, signal }) {
       index: 0,
       message: {
         role: 'assistant',
-        content: `已生成 ${images.length} 张图片。`,
+        content: [
+          { type: 'text', text: `已生成 ${images.length} 张图片。` },
+          ...images.map((image) => ({ type: 'image_url', image_url: { url: `data:${image.mime};base64,${image.b64}` } })),
+        ],
         images: images.map((image) => ({ type: 'image_url', image_url: { url: `data:${image.mime};base64,${image.b64}` } })),
       },
       finish_reason: 'stop',
