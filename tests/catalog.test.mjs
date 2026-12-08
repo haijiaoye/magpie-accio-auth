@@ -106,3 +106,23 @@ test('按模型 id 认出画图 / 画视频档位（magpie 的 /v1/images 只带
     globalThis.fetch = real
   }
 })
+
+test('画图请求的 prompt 在顶层（magpie /v1/images 的形状）', async () => {
+  const { accioChannel } = await import('../src/accio.mjs')
+  const real = globalThis.fetch
+  const bodies = []
+  globalThis.fetch = async (url, init = {}) => {
+    bodies.push(JSON.parse(String(init.body ?? '{}')))
+    return new Response('data:{"content":{"parts":[{"inline_data":{"mime_type":"image/png","data":"aGk="}}]}}\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  try {
+    const res = await accioChannel.chat({ access_token: 'a', region: 'global' }, {
+      body: { model: 'image-standard', prompt: 'a red apple', size: '1024x1024' },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(bodies[0].contents[0].parts[0].text, 'a red apple')
+    assert.equal(bodies[0].generation_config.image_config.image_size, '1K')
+  } finally {
+    globalThis.fetch = real
+  }
+})

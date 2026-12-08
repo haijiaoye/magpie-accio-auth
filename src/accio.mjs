@@ -1327,8 +1327,13 @@ const outputKindsOf = (body) => {
 const asksForImage = (body) => outputKindsOf(body).some((m) => m.includes('image'))
 const asksForVideo = (body) => outputKindsOf(body).some((m) => m.includes('video'))
 
-/** 从 OpenAI 画图请求里取提示词与尺寸。 */
+/**
+ * 从画图请求里取提示词与尺寸。
+ * ⚠️ magpie 的 `/v1/images/generations` 转过来时**顶层就是 `prompt`**，
+ *    不是 chat 的 messages —— 先读它，再回落 messages。
+ */
 const imageRequestOf = (body) => {
+  const topLevel = typeof body?.prompt === 'string' ? body.prompt.trim() : ''
   const fromMessages = Array.isArray(body?.messages)
     ? body.messages.filter((m) => m?.role === 'user').map((m) => {
       if (typeof m.content === 'string') return m.content
@@ -1338,7 +1343,7 @@ const imageRequestOf = (body) => {
     : ''
   const size = typeof body?.size === 'string' ? body.size : undefined
   const aspect = typeof body?.aspect_ratio === 'string' ? body.aspect_ratio : undefined
-  return { prompt: fromMessages, size, aspect }
+  return { prompt: topLevel !== '' ? topLevel : fromMessages, size, aspect }
 }
 
 /**
@@ -1389,6 +1394,7 @@ async function chatVideo(credential, { body, signal, waitMs = 90_000 }) {
  */
 async function chatImage(credential, { body, signal }) {
   const { prompt, size, aspect } = imageRequestOf(body)
+  if (process.env.MAGPIE_ACCIO_DEBUG === '1') console.error('[accio image]', JSON.stringify(body).slice(0, 1200))
   const tier = IMAGE_MODELS[String(body?.model)] !== undefined ? String(body?.model) : 'standard'
   const images = await generateImage(credential, { prompt, model: tier, size, aspect, signal })
   const id = `chatcmpl-accio-${Date.now().toString(36)}`
