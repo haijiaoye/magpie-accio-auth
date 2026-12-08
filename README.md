@@ -23,6 +23,35 @@
 - **多账号**：magpie 原生多账号，每个账号各自的空间选择互不影响。
 - **工具调用**：OpenAI 的 `tools` / `tool_calls` 会转成 Accio 的 Gemini 风格信封，
   工具结果按 `name` 正确配对。
+- **画图 / 画视频**：目录里列出 `image-auto` / `image-standard` / `image-pro` /
+  `image-ultra` 与 `video-auto` / `video-standard` / `video-pro` / `video-ultra`
+  八个档位，在 magpie 的「模型」里勾选后即可在 Settings → Models → Images 里选用，
+  Agent 也能通过 magpie 的图片 / 视频工具出图出片。
+
+## 画图与画视频
+
+Accio 客户端里的画图、画视频走的是**独立接口**，不在对话模型目录里（目录里那些
+`1Helix-*` 是 `visible:false` 的内部条目，直接选中会 505）。本插件把它们做成档位：
+
+| 档位 | 实际模型 / 接口 |
+| --- | --- |
+| `image-auto`、`image-standard` | `gpt-image-2`（失败回落 `gemini-3.1-flash-image`） |
+| `image-pro`、`image-ultra` | `gemini-3-pro-image` |
+| `video-*` | `/api/video/model/route` 决策真实模型，再提交异步任务 |
+
+用法：
+
+1. 供应商页把要用的档位勾上（默认不勾，避免和对话模型混在一起）；
+2. magpie 设置 → 模型 → 图片生成，选 `Accio 国际版/image-standard` 之类，
+   或用 `Automatic` 让 magpie 自己挑；
+3. 命令行也可以直接调：
+
+   ```bash
+   curl -s http://127.0.0.1:3425/v1/images/generations      -H 'content-type: application/json'      -d '{"model":"accio-global/image-standard","prompt":"a red apple","size":"1024x1024"}'
+   ```
+
+视频是异步任务：插件最多等 90 秒，没生成完就把 `taskId` 返回，之后在 Accio
+客户端或任务列表里看结果。出图、出片都按 Accio 账号的积分计费。
 
 ## 安装
 
