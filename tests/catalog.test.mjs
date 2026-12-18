@@ -127,6 +127,30 @@ test('画图请求的 prompt 在顶层（magpie /v1/images 的形状）', async 
   }
 })
 
+test('loader 生图收到 200 HTML 时返回权限错误且不继续重试', async () => {
+  const { AccioPlugin } = await import('../index.mjs')
+  process.env.MAGPIE_AUTH_PATH = '/tmp/empty-auth.json'
+  const real = globalThis.fetch
+  let count = 0
+  globalThis.fetch = async () => {
+    count += 1
+    return new Response('<html><!--rgv587_flag:sm--></html>', { status: 200, headers: { 'content-type': 'text/html;charset=utf-8' } })
+  }
+  try {
+    const plugin = await AccioPlugin({ client: { auth: { set: async () => ({ data: true }) }, tui: { showToast: async () => ({ data: true }) }, app: { log: async () => ({ data: true }) } } })
+    const opts = await plugin.auth.loader(async () => ({ type: 'oauth', access: 'a', refresh: 'r', expires: Date.now() + 3_600_000 }))
+    const res = await opts.fetch('https://accio.invalid/v1/images/generations', { method: 'POST', body: JSON.stringify({ model: 'accio/image-standard', prompt: 'a red apple' }) })
+    const json = await res.json()
+    assert.equal(res.status, 403)
+    assert.equal(json.error.type, 'permission_error')
+    assert.equal(json.error.code, 'PERMISSION_DENIED')
+    assert.match(json.error.message, /已停止续期和重试/)
+    assert.equal(count, 1)
+  } finally {
+    globalThis.fetch = real
+  }
+})
+
 test('loader 收到 /v1/images/generations 时回 OpenAI 图片格式', async () => {
   const { AccioPlugin } = await import('../index.mjs')
   process.env.MAGPIE_AUTH_PATH = '/tmp/empty-auth.json'

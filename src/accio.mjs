@@ -224,13 +224,14 @@ export const isTerminalRefreshError = (error) => {
 export const mediaTypeOf = (contentType) => String(contentType ?? '').split(';', 1)[0].trim().toLowerCase()
 
 /**
- * 网关风控拦截页：401/403 + HTML。
+ * 网关风控拦截页：HTML。
  *
- * ⚠️ 这不是 token 过期。账号被删除、封禁或被 WAF 拦截时，网关返回 HTML 页。
+ * ⚠️ 这不是 token 过期。账号被删除、封禁或被 WAF 拦截时，网关可能返回
+ *    401/403，也可能返回 200 + HTML 拦截页。
  *    此时续期只会白白消费一次性的 refresh_token，重试也只会再次撞风控。
  */
 export const isGatewayDenial = (status, contentType) =>
-  (status === 401 || status === 403) && ['text/html', 'application/xhtml+xml'].includes(mediaTypeOf(contentType))
+  [200, 401, 403].includes(status) && ['text/html', 'application/xhtml+xml'].includes(mediaTypeOf(contentType))
 
 export class AccioDeniedError extends Error {
   constructor(message) {
@@ -238,6 +239,11 @@ export class AccioDeniedError extends Error {
     this.name = 'AccioDeniedError'
     this.code = 'PERMISSION_DENIED'
   }
+}
+
+function throwIfGatewayDenied(response, action) {
+  if (!isGatewayDenial(response.status, response.headers.get('content-type'))) return
+  throw new AccioDeniedError(`accio: ${action}被网关拦截（HTTP ${response.status} HTML），疑似风控或账号受限；已停止续期和重试，请在官方客户端确认账号状态`)
 }
 
 /**
@@ -289,6 +295,7 @@ export async function listTeams(credential) {
     body: JSON.stringify({ accessToken: credential.access_token }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
+  throwIfGatewayDenied(res, '空间列表查询')
   const text = await res.text().catch(() => '')
   let body
   try {
@@ -1160,6 +1167,7 @@ export async function generateImage(credential, { prompt, model = 'auto', aspect
       }),
       signal,
     )
+    throwIfGatewayDenied(res, '生图')
     if (!res.ok) throw new Error(`accio: 生图 HTTP ${res.status}`)
     const text = await res.text()
     const images = []
@@ -1210,6 +1218,7 @@ export async function submitVideo(credential, { prompt, mode = 't2v', tier = 'vi
       }),
       signal,
     )
+    throwIfGatewayDenied(res, '视频接口')
     const text = await res.text()
     let data
     try { data = JSON.parse(text) } catch { throw new Error(`accio: 视频接口返回非 JSON（HTTP ${res.status}）`) }
@@ -1258,6 +1267,7 @@ export async function queryVideo(credential, taskId, { signal } = {}) {
     }),
     signal,
   )
+  throwIfGatewayDenied(res, '视频任务查询')
   const data = await res.json().catch(() => undefined)
   if (data?.success !== true) throw new Error(`accio: 查询视频任务失败（${data?.code ?? res.status}）`)
   const task = data.data ?? {}
@@ -1513,9 +1523,12 @@ async function chat(credential, { body: openaiBody, signal, renew }) {
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
   if (!contentType.includes('text/event-stream')) {
     const peek = await response.text().catch(() => '')
+    if (isGatewayDenial(response.status, contentType)) {
+      return deniedResponse(response.status, peek)
+    }
     return Response.json(
-      { error: { type: 'provider_error', message: `accio: 上游未返回事件流（content-type: ${contentType || '(空)'}）——`
-        + `通常是被风控拦截（网关返回 200 + HTML 拦截页）。${peek === '' ? '' : ` 服务端原文：${peek.slice(0, 200)}`}` } },
+      { error: { type: 'provider_error', message: `accio: 上游未返回事件流（content-type: ${contentType || '(空)'}）。`
+        + `${peek === '' ? '' : ` 服务端原文：${peek.slice(0, 200)}`}` } },
       { status: 502 },
     )
   }
@@ -1587,6 +1600,7 @@ async function entitlementGet(path, credential) {
     },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
+  throwIfGatewayDenied(response, '余额查询')
   const text = await response.text().catch(() => '')
   let payload
   try {

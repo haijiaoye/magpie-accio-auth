@@ -566,9 +566,10 @@ function makePlugin({
               })
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error)
+              const denied = error?.code === 'PERMISSION_DENIED'
               return Response.json(
-                { error: { type: 'provider_error', message } },
-                { status: 502 },
+                { error: { type: denied ? 'permission_error' : 'provider_error', ...(denied ? { code: 'PERMISSION_DENIED' } : {}), message } },
+                { status: denied ? 403 : 502 },
               )
             }
           },
