@@ -78,7 +78,15 @@ const TEAMS_PATH = '/api/team/queryUserTeams'
 
 const CLIENT_ID = 'accio-work'
 const APP_KEY = 'OneChat'
-const APP_VERSION = '0.34.4'
+const APP_VERSION = '0.42.1'
+/**
+ * 显式 User-Agent（与官方桌面端 0.42.1 对齐）。
+ *
+ * ⚠️ 插件跑在 magpie 的 Bun 宿主里，Bun 的 fetch 默认发 `User-Agent: Bun/<版本>`；
+ *    2026-12-18 14:59 起阿里网关风控（bixi punish 页）会把 Bun 默认 UA 拦掉——
+ *    同一请求只把 UA 换成 node / Chrome 就放行。所有网关请求都要带这个头。
+ */
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Accio/0.42.1 Chrome/150.0.7871.250 Electron/40.0.0 Safari/537.36'
 
 const REQUEST_TIMEOUT_MS = 30_000
 /** 生图 / 生视频单次请求的超时（上游出图常要 1 分钟以上）。 */
@@ -199,7 +207,7 @@ function toCredential(path, data, extra = {}, previous = undefined) {
 const exchangeCode = async ({ code, codeVerifier, redirectUri, region }) => {
   const res = await fetch(`${GATEWAY}${TOKEN_EXCHANGE_PATH}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': USER_AGENT },
     body: JSON.stringify({ code, codeVerifier, clientId: CLIENT_ID, redirectUri }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
@@ -251,7 +259,7 @@ export async function refreshCredential(current) {
   }
   const res = await fetch(`${GATEWAY}${REFRESH_PATH}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': USER_AGENT },
     body: JSON.stringify({ accessToken: current.access_token, refreshToken: current.refresh_token }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
@@ -285,7 +293,7 @@ export async function refreshCredential(current) {
 export async function listTeams(credential) {
   const res = await fetch(`${GATEWAY}${TEAMS_PATH}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': USER_AGENT },
     body: JSON.stringify({ accessToken: credential.access_token }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
@@ -526,6 +534,7 @@ async function catalog(credential) {
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
+        'User-Agent': USER_AGENT,
         ...siteHeadersOf(credential),
         ...teamHeadersOf(credential),
       },
@@ -679,6 +688,7 @@ function accioHeaders(credential) {
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
+    'User-Agent': USER_AGENT,
     utdid: utdidOf(),
     version: APP_VERSION,
     appKey: APP_KEY,
@@ -1116,6 +1126,7 @@ export const VIDEO_MODELS = {
 const jsonHeaders = (credential, accept = 'application/json') => ({
   'Content-Type': 'application/json',
   Accept: accept,
+  'User-Agent': USER_AGENT,
   utdid: utdidOf(),
   version: APP_VERSION,
   appKey: APP_KEY,
@@ -1582,6 +1593,7 @@ async function entitlementGet(path, credential) {
     method: 'GET',
     headers: {
       Accept: 'application/json',
+      'User-Agent': USER_AGENT,
       ...siteHeadersOf(credential),
       ...teamHeadersOf(credential),
     },
