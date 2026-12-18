@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { normalizeModel, parseCatalog } from '../src/accio.mjs'
+import { accioClientVersion } from '../src/client-version.mjs'
 
 const raw = (over = {}) => ({
   modelCode: '1Drift-T3TB6WS9a23w',
@@ -62,6 +63,27 @@ test('媒体档位（画图/画视频）也在目录里，并标了输出类型'
   assert.deepEqual(videoTiers, Object.keys(VIDEO_MODELS))
   assert.equal(IMAGE_MODELS.standard.model, 'gpt-image-2')
   assert.equal(IMAGE_MODELS.pro.model, 'gemini-3-pro-image')
+})
+
+test('对话请求上报当前官方客户端版本，而不是固定的旧版本', async () => {
+  const { accioChannel } = await import('../src/accio.mjs')
+  let headers
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (_url, init) => {
+    headers = init.headers
+    return new Response('<html></html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+  }
+  try {
+    await accioChannel.chat({ access_token: 'test' }, {
+      body: { model: 'qwen-3-8-flash', messages: [{ role: 'user', content: 'ping' }] },
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.equal(headers.version, accioClientVersion())
+  assert.notEqual(headers.version, '0.34.4')
+  assert.equal(headers.appKey, 'OneChat')
+  assert.ok(headers.utdid)
 })
 
 test('目录里媒体模型声明 output.image / output.video，对话模型不声明', async () => {

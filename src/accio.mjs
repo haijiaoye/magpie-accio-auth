@@ -29,6 +29,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { fetchWithRetry } from './transport.mjs'
+import { accioClientVersion } from './client-version.mjs'
 /**
  * utdid：装机级稳定 id（阿里网关用它做风控基线；缺失会吃到 200+风控拦截页）。
  *
@@ -78,7 +79,7 @@ const TEAMS_PATH = '/api/team/queryUserTeams'
 
 const CLIENT_ID = 'accio-work'
 const APP_KEY = 'OneChat'
-const APP_VERSION = '0.34.4'
+const APP_VERSION = accioClientVersion()
 
 const REQUEST_TIMEOUT_MS = 30_000
 /** 生图 / 生视频单次请求的超时（上游出图常要 1 分钟以上）。 */
