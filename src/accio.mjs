@@ -28,7 +28,7 @@
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
-import { fetchWithRetry } from './transport.mjs'
+import { fetchWithRetry, gatewayFetch } from './transport.mjs'
 import { accioClientVersion } from './client-version.mjs'
 /**
  * utdid：装机级稳定 id（阿里网关用它做风控基线；缺失会吃到 200+风控拦截页）。
@@ -198,7 +198,7 @@ function toCredential(path, data, extra = {}, previous = undefined) {
 }
 
 const exchangeCode = async ({ code, codeVerifier, redirectUri, region }) => {
-  const res = await fetch(`${GATEWAY}${TOKEN_EXCHANGE_PATH}`, {
+  const res = await gatewayFetch(`${GATEWAY}${TOKEN_EXCHANGE_PATH}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ code, codeVerifier, clientId: CLIENT_ID, redirectUri }),
@@ -256,7 +256,7 @@ export async function refreshCredential(current) {
   if (typeof current?.refresh_token !== 'string' || current.refresh_token === '') {
     throw new Error('凭据缺少 refresh_token，请重新登录')
   }
-  const res = await fetch(`${GATEWAY}${REFRESH_PATH}`, {
+  const res = await gatewayFetch(`${GATEWAY}${REFRESH_PATH}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ accessToken: current.access_token, refreshToken: current.refresh_token }),
@@ -290,7 +290,7 @@ export async function refreshCredential(current) {
  *    JSON，数字/字符串混用会让 `x-team-id` 拼出 `10478012.0` 这类值）。
  */
 export async function listTeams(credential) {
-  const res = await fetch(`${GATEWAY}${TEAMS_PATH}`, {
+  const res = await gatewayFetch(`${GATEWAY}${TEAMS_PATH}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ accessToken: credential.access_token }),
@@ -529,7 +529,7 @@ async function catalog(credential) {
   try {
     // 商户空间的目录与个人空间不同（倍率/可见集都可能不一样），
     // 带上 x-team-id + teamId 才拿到该空间的真实目录。
-    const res = await fetch(`${GATEWAY}${CATALOG_PATH}${teamQueryOf(credential) === '' ? '' : `?teamId=${encodeURIComponent(credential.team_id)}`}`, {
+    const res = await gatewayFetch(`${GATEWAY}${CATALOG_PATH}${teamQueryOf(credential) === '' ? '' : `?teamId=${encodeURIComponent(credential.team_id)}`}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1160,7 +1160,7 @@ export async function generateImage(credential, { prompt, model = 'auto', aspect
       properties: { normalized_response: 'true' },
     }
     const res = await fetchWithRetry(
-      () => fetch(`${GATEWAY}${LLM_PATH}?sg_k=${sgKOf(requestId)}`, {
+      () => gatewayFetch(`${GATEWAY}${LLM_PATH}?sg_k=${sgKOf(requestId)}`, {
         method: 'POST',
         headers: { ...jsonHeaders(credential, 'text/event-stream'), Accept: 'text/event-stream' },
         body: JSON.stringify(payload),
@@ -1211,7 +1211,7 @@ export async function submitVideo(credential, { prompt, mode = 't2v', tier = 'vi
   const mediaModelCode = VIDEO_MODELS[String(tier)]?.code ?? 'video_auto'
   const post = async (path, body) => {
     const res = await fetchWithRetry(
-      () => fetch(`${GATEWAY}${path}`, {
+      () => gatewayFetch(`${GATEWAY}${path}`, {
         method: 'POST',
         headers: jsonHeaders(credential),
         body: JSON.stringify({ accessToken: credential.access_token, token: credential.access_token, ...body }),
@@ -1260,7 +1260,7 @@ export async function submitVideo(credential, { prompt, mode = 't2v', tier = 'vi
 /** 查视频任务：`{status, videoUrl, error}`（状态原样给上游的 taskStatus）。 */
 export async function queryVideo(credential, taskId, { signal } = {}) {
   const res = await fetchWithRetry(
-    () => fetch(`${GATEWAY}/api/video/query`, {
+    () => gatewayFetch(`${GATEWAY}/api/video/query`, {
       method: 'POST',
       headers: jsonHeaders(credential),
       body: JSON.stringify({ accessToken: credential.access_token, token: credential.access_token, taskId }),
@@ -1475,7 +1475,7 @@ async function chat(credential, { body: openaiBody, signal, renew }) {
   if (stop.length > 0) payload.stop_sequences = stop
 
   const send = (cred) => fetchWithRetry(
-    () => fetch(`${GATEWAY}${LLM_PATH}?sg_k=${sgKOf(requestId)}`, {
+    () => gatewayFetch(`${GATEWAY}${LLM_PATH}?sg_k=${sgKOf(requestId)}`, {
       method: 'POST',
       headers: accioHeaders(cred),
       body: JSON.stringify(payload),
@@ -1592,7 +1592,7 @@ const CREDIT_BUCKETS = [
 async function entitlementGet(path, credential) {
   // 商户空间：额度接口必须带 `?teamId=`（只带 x-team-id 头会 406，实测）。
   const url = `${GATEWAY}${path}?accessToken=${encodeURIComponent(credential.access_token)}${teamQueryOf(credential)}`
-  const response = await fetch(url, {
+  const response = await gatewayFetch(url, {
     method: 'GET',
     headers: {
       Accept: 'application/json',

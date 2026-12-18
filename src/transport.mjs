@@ -4,8 +4,21 @@
 //    `MAGPIE_ACCIO_DEBUG=1` 时落到系统临时目录。
 
 import { appendFileSync, mkdirSync } from 'node:fs'
+import http2 from 'node:http2'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+
+const NATIVE_FETCH = globalThis.fetch
+const IS_BUN = typeof process.versions?.bun === 'string'
+const GATEWAY_HOST = 'phoenix-gw.alibaba.com'
+const H2_FORBIDDEN_HEADERS = new Set([
+  'connection',
+  'host',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'upgrade',
+])
 
 /** 全链路诊断日志（默认关闭）。 */
 export function debugLog(line) {
@@ -63,4 +76,186 @@ export async function fetchWithRetry(fetchOnce, signal, retries = 2) {
     }
   }
   throw lastError
+}
+
+const abortReasonOf = (signal) =>
+  signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+
+const normalizeBody = (body) => {
+  if (body === undefined || body === null) return { supported: true, body: undefined }
+  if (typeof body === 'string' || ArrayBuffer.isView(body) || body instanceof ArrayBuffer) {
+    return { supported: true, body }
+  }
+  if (body instanceof URLSearchParams) return { supported: true, body: body.toString() }
+  return { supported: false }
+}
+
+const responseHeadersOf = (raw) => {
+  const headers = new Headers()
+  for (const [name, value] of Object.entries(raw)) {
+    if (name.startsWith(':')) continue
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (item !== undefined) headers.append(name, String(item))
+    }
+  }
+  return headers
+}
+
+/**
+ * 用 Node 兼容的 http2 模块发请求。
+ *
+ * ⚠️ Bun 1.4 的全局 fetch 固定走 HTTP/1.1；Accio 网关会把它当成非官方客户端
+ *    返回 200 + HTML 风控页。官方 Electron 客户端和 Node 26 的 fetch 都走
+ *    HTTP/2。这里只替换传输层，不改请求头、凭据或签名。
+ */
+export function http2Fetch(input, init = {}) {
+  let target
+  try {
+    target = input instanceof URL ? input : new URL(String(input))
+  } catch (error) {
+    return Promise.reject(new TypeError('Invalid URL', { cause: error }))
+  }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+    return Promise.reject(new TypeError(`Unsupported protocol: ${target.protocol}`))
+  }
+  const normalized = normalizeBody(init.body)
+  if (!normalized.supported) {
+    return Promise.reject(new TypeError('Unsupported HTTP/2 request body'))
+  }
+  const method = String(init.method ?? 'GET').toUpperCase()
+  const signal = init.signal
+  if (signal?.aborted) return Promise.reject(abortReasonOf(signal))
+
+  const requestHeaders = {
+    ':method': method,
+    ':path': `${target.pathname}${target.search}`,
+  }
+  for (const [name, value] of new Headers(init.headers ?? {})) {
+    const lower = name.toLowerCase()
+    if (!H2_FORBIDDEN_HEADERS.has(lower)) requestHeaders[lower] = value
+  }
+
+  return new Promise((resolve, reject) => {
+    const client = http2.connect(target.origin)
+    let request
+    let controller
+    let settled = false
+    let responseReceived = false
+    let streamClosed = false
+
+    const cleanupAbort = () => signal?.removeEventListener('abort', onAbort)
+    const rejectOnce = (error) => {
+      if (settled) return
+      settled = true
+      cleanupAbort()
+      client.destroy()
+      reject(signal?.aborted ? abortReasonOf(signal) : error)
+    }
+    const failStream = (error) => {
+      if (streamClosed) return
+      streamClosed = true
+      cleanupAbort()
+      try { controller?.error(error) } catch { /* 流已被消费方取消 */ }
+      client.close()
+    }
+    const onAbort = () => {
+      const reason = abortReasonOf(signal)
+      if (!responseReceived) {
+        rejectOnce(reason)
+        return
+      }
+      try { request?.close(http2.constants.NGHTTP2_CANCEL) } catch { /* 已关闭 */ }
+      failStream(reason)
+    }
+
+    client.once('error', (error) => {
+      if (responseReceived) failStream(error)
+      else rejectOnce(error)
+    })
+    client.once('close', () => {
+      if (!responseReceived) rejectOnce(new Error('HTTP/2 会话已关闭'))
+      else if (!streamClosed) failStream(new Error('HTTP/2 会话已关闭'))
+    })
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      request = client.request(requestHeaders)
+    } catch (error) {
+      rejectOnce(error)
+      return
+    }
+    request.on('error', (error) => {
+      if (responseReceived) failStream(error)
+      else rejectOnce(error)
+    })
+    request.on('aborted', () => {
+      const error = new Error('HTTP/2 响应已中止')
+      if (responseReceived) failStream(error)
+      else rejectOnce(error)
+    })
+    request.once('response', (rawHeaders) => {
+      if (settled) return
+      responseReceived = true
+      settled = true
+      const status = Number(rawHeaders[':status'] ?? 0)
+      if (!Number.isInteger(status) || status < 200 || status > 599) {
+        cleanupAbort()
+        client.destroy()
+        reject(new Error(`HTTP/2 响应状态码无效：${rawHeaders[':status'] ?? '(空)'}`))
+        return
+      }
+      const headers = responseHeadersOf(rawHeaders)
+      if (method === 'HEAD' || [204, 205, 304].includes(status)) {
+        request.resume()
+        request.once('end', () => {
+          streamClosed = true
+          cleanupAbort()
+          client.close()
+        })
+        resolve(new Response(null, { status, headers }))
+        return
+      }
+      const stream = new ReadableStream({
+        start(streamController) {
+          controller = streamController
+          request.on('data', (chunk) => {
+            streamController.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk))
+          })
+          request.once('end', () => {
+            streamClosed = true
+            cleanupAbort()
+            streamController.close()
+            client.close()
+          })
+          if (signal?.aborted) onAbort()
+        },
+        cancel() {
+          streamClosed = true
+          cleanupAbort()
+          try { request.close(http2.constants.NGHTTP2_CANCEL) } catch { /* 已关闭 */ }
+          client.close()
+        },
+      })
+      resolve(new Response(stream, { status, headers }))
+    })
+    request.end(normalized.body)
+  })
+}
+
+/**
+ * 网关请求入口：Bun 的原生 fetch 走 HTTP/1.1 会被风控，改用 HTTP/2；
+ * 被宿主/测试替换过的 fetch 保持原样，方便代理和 mock。
+ */
+export function gatewayFetch(input, init = {}) {
+  const isPlainInput = typeof input === 'string' || input instanceof URL
+  if (IS_BUN && globalThis.fetch === NATIVE_FETCH && isPlainInput && normalizeBody(init.body).supported) {
+    let target
+    try {
+      target = input instanceof URL ? input : new URL(input)
+    } catch { /* 交给 fetch 报错 */ }
+    if (target?.protocol === 'https:' && target.hostname === GATEWAY_HOST) {
+      return http2Fetch(target, init)
+    }
+  }
+  return globalThis.fetch(input, init)
 }
