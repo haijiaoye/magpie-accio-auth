@@ -524,8 +524,7 @@ export function parseCatalog(body) {
   })
 }
 
-async function catalog(credential) {
-  let entries
+async function fetchChatCatalog(credential) {
   try {
     // 商户空间的目录与个人空间不同（倍率/可见集都可能不一样），
     // 带上 x-team-id + teamId 才拿到该空间的真实目录。
@@ -540,8 +539,21 @@ async function catalog(credential) {
       body: JSON.stringify({ token: credential.access_token }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
-    if (res.ok) entries = parseCatalog(await res.json())
+    if (res.ok) return parseCatalog(await res.json())
   } catch { /* 目录失败回落兜底表 */ }
+  return undefined
+}
+
+async function catalog(credential) {
+  // 对话目录与媒体目录互不拖累：任一失败只回落它自己的兜底表。
+  const [entries, media] = await Promise.all([fetchChatCatalog(credential), fetchMediaCatalog(credential)])
+  if (media !== undefined) {
+    const list = [
+      ...(media.image.length > 0 ? media.image : IMAGE_FALLBACK),
+      ...(media.video.length > 0 ? media.video : VIDEO_FALLBACK),
+    ]
+    mediaIndex[regionOf(credential)] = list
+  }
   const isGlobal = credential?.region === SITE_GLOBAL
   const fallback = isGlobal ? FALLBACK_MODELS_GLOBAL : FALLBACK_MODELS
   const list = entries !== undefined && entries.length > 0 ? entries : fallback
@@ -578,27 +590,7 @@ async function catalog(credential) {
       release_date: '',
     }
   }
-  for (const media of MEDIA_MODELS) {
-    models[media.id] = {
-      name: media.name,
-      limit: { context: 4096, output: media.media === 'image' ? 1 : 1 },
-      tool_call: false,
-      capabilities: {
-        temperature: false,
-        reasoning: false,
-        attachment: media.media === 'video',
-        toolcall: false,
-        input: { text: true, image: media.media === 'video', audio: false, video: false, pdf: false },
-        output: { text: false, image: media.media === 'image', audio: false, video: media.media === 'video', pdf: false },
-      },
-      options: {},
-      headers: {},
-      variants: {},
-      status: 'active',
-      release_date: '',
-    }
-  }
-  return models
+  return { ...models, ...mediaModelsOf(mediaListOf(credential)) }
 }
 
 /** 档位仅展示：DSH 实测上游无任何受控字段（请求体不带 effort）。 */
@@ -1088,37 +1080,178 @@ export async function* accioSseToOpenAi(body, { model, signal } = {}) {
 
 // ── 生图 / 生视频 ────────────────────────────────────────────────────────
 //
-// 两条链路都是在网关的**另一组端点**上（不在模型目录里，目录里的 `1Helix-*`
-// 只标了 `visible:false`，选中会 505），实测 2026-12：
+// 媒体模型不在对话目录里，而在 `POST /api/media/catalog`（官方客户端 0.42.1
+// 起由 `media_catalog_enabled` 全量启用），实测 2026-12-21：7 个生图 + 6 个生视频。
 //
-//   · 生图：还是 `POST /api/adk/llm/generateContent`，但上行要带
-//     `generation_config.response_modalities: ['TEXT','IMAGE']`，模型名用
-//     `gpt-image-2` / `gemini-3.1-flash-image` / `gemini-3-pro-image`。
+//   · 生图：仍走 `POST /api/adk/llm/generateContent`（`media_image_sse_enabled`
+//     未开），上行 `model: 'gpt-image-2'`，真正选模靠
+//     `properties.media_model_code`（+ `media_catalog_version: '1'`、
+//     `media_operation: 'IMAGE_GENERATION'`），与客户端 `Ne()` 同口径。
 //     图片以 `content.parts[].inline_data.{mime_type,data}` 回（base64）。
-//     档位 → 模型与客户端一致（VM:LegacyLlmProvider）：
-//       auto/simple → gpt-image-2      （失败回退 gemini-3.1-flash-image）
-//       standard    → gemini-3.1-flash-image
-//       pro/ultra   → gemini-3-pro-image
-//   · 生视频：`/api/video/model/route` 决策真实模型 → `/api/video/generate`
-//     提交异步任务 → `/api/video/query` 轮询 `videoUrl`。
+//     只有「自动」失败时才回退 `gemini-3.1-flash-image`；明确选了具体模型
+//     失败就直接报错，不静默换模型。
+//   · 生视频：`/api/video/model/route` 按目录的 `mediaModelCode` 决策真实模型 →
+//     `/api/video/generate` 提交异步任务 → `/api/video/query` 轮询 `videoUrl`。
 //
 // ⚠️ 这两组端点 token 都在 **body**（`token` / `accessToken`），且**不要**带
 //    `?teamId=`（额度端点才需要）；商户空间只带 `x-team-id` 头。
 
-/** 生图档位 → 网关模型名（与客户端 `R(taskType)` 一致）。 */
-export const IMAGE_MODELS = {
-  auto: { model: 'gpt-image-2', name: '图片 · Auto (GPT Image 2)', fallback: 'gemini-3.1-flash-image' },
-  standard: { model: 'gpt-image-2', name: '图片 · Standard (GPT Image 2)', fallback: 'gemini-3.1-flash-image' },
-  pro: { model: 'gemini-3-pro-image', name: '图片 · Pro (Gemini 3 Pro Image)' },
-  ultra: { model: 'gemini-3-pro-image', name: '图片 · Ultra (Gemini 3 Pro Image)' },
+const MEDIA_CATALOG_PATH = '/api/media/catalog'
+/** 生图上行的 `model`（客户端 `I('auto')`）；选模交给 `media_model_code`。 */
+const IMAGE_WIRE_MODEL = 'gpt-image-2'
+/** 只给「自动」用的回退模型（客户端 `ve('auto')` → `simple`）。 */
+const IMAGE_FALLBACK_WIRE_MODEL = 'gemini-3.1-flash-image'
+const MEDIA_LANGUAGE = 'zh-CN'
+
+/** 已知目录 code 的对外 id（跨语言稳定；`1Helix-*` 不可读，单独起名）。 */
+const KNOWN_MEDIA_IDS = {
+  auto: 'image-auto',
+  image_standard: 'image-standard',
+  image_pro: 'image-pro',
+  image_ultra: 'image-ultra',
+  '1Helix-F26aR8wL3pN7': 'image-26-fast',
+  image_26_pro: 'image-26-pro',
+  '1Helix-S26bU7xM4qR9': 'image-26-ultra',
 }
 
-/** 生视频档位 → 目录里的 mediaModelCode（`/api/media/catalog` 同口径）。 */
-export const VIDEO_MODELS = {
-  video_auto: { code: 'video_auto', name: '视频 · Auto' },
-  video_standard: { code: 'video_standard', name: '视频 · Standard' },
-  video_pro: { code: 'video_pro', name: '视频 · Pro' },
-  video_ultra: { code: 'video_ultra', name: '视频 · Ultra' },
+/** 目录 code → 对外 id。未知 code 也给稳定 id（只依赖 code，不依赖展示语言）。 */
+export function mediaIdOf(media, code) {
+  const known = KNOWN_MEDIA_IDS[code]
+  if (known !== undefined && known.startsWith(`${media}-`)) return known
+  const prefix = `${media}_`
+  const rest = code.startsWith(prefix) ? code.slice(prefix.length) : code
+  return `${media}-${slugOf(rest) || slugOf(code)}`
+}
+
+const mediaEntry = (media, raw) => ({
+  id: mediaIdOf(media, raw.code),
+  code: raw.code,
+  media,
+  name: raw.name,
+  ...(raw.multiple !== undefined ? { multiple: raw.multiple } : {}),
+  ...(raw.isDefault === true ? { isDefault: true } : {}),
+})
+
+/** 生图兜底表（2026-12-21 `/api/media/catalog` 实测，按 order 升序）。 */
+const IMAGE_FALLBACK = [
+  { code: 'auto', name: '自动', multiple: 0.35, isDefault: true },
+  { code: 'image_standard', name: '全能图片 2.5 Fast', multiple: 0.7 },
+  { code: 'image_pro', name: '全能图片 2.5 Pro', multiple: 1 },
+  { code: 'image_ultra', name: '全能图片 2.5 Ultra', multiple: 2.4 },
+  { code: '1Helix-F26aR8wL3pN7', name: '全能图片 2.6 Fast', multiple: 7 },
+  { code: 'image_26_pro', name: '全能图片 2.6 Pro', multiple: 9 },
+  { code: '1Helix-S26bU7xM4qR9', name: '全能图片 2.6 Ultra', multiple: 9 },
+].map((raw) => mediaEntry('image', raw))
+
+/** 生视频兜底表（同上；「自动」按实际命中模型计费，没有固定倍率）。 */
+const VIDEO_FALLBACK = [
+  { code: 'video_auto', name: '自动', isDefault: true },
+  { code: 'video_standard', name: 'Minimax H3', multiple: 0.63 },
+  { code: 'video_pro', name: '全能视频 2.0 Fast', multiple: 1 },
+  { code: 'video_ultra', name: '全能视频 2.5', multiple: 1.89 },
+  { code: 'video_happywan', name: 'HappyWan', multiple: 0.75 },
+  { code: 'video_sd26', name: '全能视频 2.6', multiple: 1.89 },
+].map((raw) => mediaEntry('video', raw))
+
+const mediaLabelOf = (entry) => `${entry.media === 'image' ? '图片' : '视频'} · ${entry.name}`
+
+/** 生图模型（键 = 对外 id 去掉 `image-`，兼容旧的 `auto/standard/pro/ultra`）。 */
+export const IMAGE_MODELS = Object.fromEntries(IMAGE_FALLBACK.map((entry) => [entry.id.slice('image-'.length), {
+  code: entry.code,
+  model: IMAGE_WIRE_MODEL,
+  name: mediaLabelOf(entry),
+  ...(entry.multiple !== undefined ? { multiple: entry.multiple } : {}),
+  ...(entry.code === 'auto' ? { fallback: IMAGE_FALLBACK_WIRE_MODEL } : {}),
+}]))
+
+/** 生视频模型（键 = 目录 mediaModelCode）。 */
+export const VIDEO_MODELS = Object.fromEntries(VIDEO_FALLBACK.map((entry) => [entry.code, {
+  code: entry.code,
+  name: mediaLabelOf(entry),
+  ...(entry.multiple !== undefined ? { multiple: entry.multiple } : {}),
+}]))
+
+/**
+ * `POST /api/media/catalog` → `{ image, video }`（各自按 order 升序）。
+ *
+ * 过滤与客户端一致：`enabled === false`、`locked` 非空剔除；生图再剔除
+ * `ext.generate.supported === false`（只能改图、不能生图的条目）。
+ */
+export function parseMediaCatalog(body) {
+  const data = body?.data
+  const pick = (media) => {
+    const groups = data !== null && typeof data === 'object' && Array.isArray(data[media]) ? data[media] : []
+    const rows = []
+    for (const group of groups) {
+      for (const raw of Array.isArray(group?.modelList) ? group.modelList : []) {
+        if (raw === null || typeof raw !== 'object') continue
+        const code = nonEmpty(raw.modelCode)
+        if (code === undefined) continue
+        if (raw.enabled === false) continue
+        if (raw.locked !== null && raw.locked !== undefined && raw.locked !== false) continue
+        if (media === 'image' && raw.ext?.generate?.supported === false) continue
+        const multiple = typeof raw.effectiveMultiple === 'number' && Number.isFinite(raw.effectiveMultiple)
+          ? raw.effectiveMultiple : undefined
+        const order = typeof raw.order === 'number' && Number.isFinite(raw.order) ? raw.order : Number.MAX_SAFE_INTEGER
+        rows.push({ order, entry: mediaEntry(media, { code, name: nonEmpty(raw.modelDisplayName) ?? code, multiple, isDefault: raw.isDefault === true }) })
+      }
+    }
+    const seen = new Set()
+    return rows
+      .sort((a, b) => a.order - b.order)
+      .map((row) => row.entry)
+      .filter((entry) => (seen.has(entry.id) ? false : seen.add(entry.id)))
+  }
+  return { image: pick('image'), video: pick('video') }
+}
+
+/** 国内 / 国际各一份最近一次拉到的媒体目录（空 = 用兜底表）。 */
+const mediaIndex = { [SITE_CN]: [], [SITE_GLOBAL]: [] }
+const regionOf = (credential) => (credential?.region === SITE_GLOBAL ? SITE_GLOBAL : SITE_CN)
+const mediaListOf = (credential) => {
+  const list = mediaIndex[regionOf(credential)]
+  return list.length > 0 ? list : MEDIA_MODELS
+}
+
+/** 按对外 id 找媒体模型（chat 入口用：对话 slug 里也有 `standard`，不能按 code/档位认）。 */
+const mediaById = (slug, credential) => {
+  const key = String(slug ?? '').trim()
+  if (key === '') return undefined
+  const match = (m) => m.id === key || m.id === slugOf(key)
+  return mediaListOf(credential).find(match) ?? MEDIA_MODELS.find(match)
+}
+
+/** 对外 id / 旧档位（`standard`、`video_auto`）/ 目录 code 都认。 */
+function resolveMedia(input, credential, media) {
+  const key = String(input ?? '').trim()
+  if (key === '') return undefined
+  const match = (m) => m.media === media
+    && (m.id === key || m.code === key || m.id === `${media}-${key}` || m.id === slugOf(key))
+  return mediaListOf(credential).find(match) ?? MEDIA_MODELS.find(match)
+}
+
+async function fetchMediaCatalog(credential) {
+  try {
+    const res = await gatewayFetch(`${GATEWAY}${MEDIA_CATALOG_PATH}`, {
+      method: 'POST',
+      headers: { ...jsonHeaders(credential), 'x-language': MEDIA_LANGUAGE, 'Accept-Language': MEDIA_LANGUAGE },
+      body: JSON.stringify({
+        utdid: utdidOf(),
+        version: APP_VERSION,
+        accessToken: credential.access_token,
+        token: credential.access_token,
+        mediaTypeList: ['image', 'video'],
+        supportAuto: true,
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    })
+    if (!res.ok || mediaTypeOf(res.headers.get('content-type')) !== 'application/json') return undefined
+    const body = await res.json()
+    if (body?.success !== true) return undefined
+    return parseMediaCatalog(body)
+  } catch {
+    return undefined
+  }
 }
 
 const jsonHeaders = (credential, accept = 'application/json') => ({
@@ -1131,10 +1264,22 @@ const jsonHeaders = (credential, accept = 'application/json') => ({
   ...teamHeadersOf(credential),
 })
 
-/** 生图：一次返回全部图片（base64）。`aspect` 形如 `1:1`；`size` 形如 `1024x1024`。 */
+/** gpt-image 的像素尺寸：16 对齐、夹在 256..4096（客户端 `He()` 同口径）。 */
+const layoutSizeOf = (size) => {
+  const match = /^(\d+)x(\d+)$/.exec(String(size ?? '').trim())
+  if (match === null) return undefined
+  const align = (n) => Math.min(Math.max(Math.ceil(n / 16) * 16, 256), 4096)
+  const [w, h] = [Number(match[1]), Number(match[2])]
+  return w > 0 && h > 0 ? `${align(w)}x${align(h)}` : undefined
+}
+
+/**
+ * 生图：一次返回全部图片（base64）。`aspect` 形如 `1:1`；`size` 形如 `1024x1024`。
+ * `model` 可以是对外 id（`image-26-pro`）、旧档位（`standard`）或目录 code。
+ */
 export async function generateImage(credential, { prompt, model = 'auto', aspect, size, signal }) {
   if (typeof prompt !== 'string' || prompt.trim() === '') throw new Error('accio: 生图需要 prompt')
-  const tier = IMAGE_MODELS[String(model)] === undefined ? IMAGE_MODELS.auto : IMAGE_MODELS[String(model)]
+  const entry = resolveMedia(model, credential, 'image') ?? resolveMedia('auto', credential, 'image') ?? IMAGE_FALLBACK[0]
   const imageConfig = {}
   if (typeof aspect === 'string' && aspect !== '') imageConfig.aspect_ratio = aspect
   if (typeof size === 'string' && /^\d+x\d+$/.test(size)) {
@@ -1143,21 +1288,39 @@ export async function generateImage(credential, { prompt, model = 'auto', aspect
   }
   if (imageConfig.image_size === undefined) imageConfig.image_size = '1K'
 
-  const once = async (wire) => {
+  const once = async (wire, mediaModelCode) => {
     const requestId = requestIdOf()
+    const wireImageConfig = { ...imageConfig }
+    const layoutSize = wire.startsWith('gpt-image') ? layoutSizeOf(size) : undefined
+    if (layoutSize !== undefined) wireImageConfig.layout_size = layoutSize
+    const generationConfig = { response_modalities: ['TEXT', 'IMAGE'], image_config: wireImageConfig }
     const payload = {
       model: wire,
       empid: '',
       tenant: '',
-      iai_tag: '',
+      iai_tag: 'pheonix_image_edit',
       request_id: requestId,
       user_request_id: requestId,
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generation_config: { response_modalities: ['TEXT', 'IMAGE'], ...(Object.keys(imageConfig).length > 0 ? { image_config: imageConfig } : {}) },
+      generation_config: generationConfig,
       token: credential.access_token,
       message_id: messageIdOf(requestId),
       incremental: true,
-      properties: { normalized_response: 'true' },
+      // ⚠️ 键形照抄客户端：媒体字段 snake_case，`generationConfig` 是驼峰键 + JSON 串（gw-lib `re()`）。
+      properties: {
+        normalized_response: 'true',
+        ...(mediaModelCode !== undefined
+          ? { media_catalog_version: '1', media_model_code: mediaModelCode, media_operation: 'IMAGE_GENERATION' }
+          : {}),
+        generationConfig: JSON.stringify({
+          responseModalities: generationConfig.response_modalities,
+          imageConfig: {
+            ...(wireImageConfig.aspect_ratio !== undefined ? { aspectRatio: wireImageConfig.aspect_ratio } : {}),
+            imageSize: wireImageConfig.image_size,
+            ...(wireImageConfig.layout_size !== undefined ? { layoutSize: wireImageConfig.layout_size } : {}),
+          },
+        }),
+      },
     }
     const res = await fetchWithRetry(
       () => gatewayFetch(`${GATEWAY}${LLM_PATH}?sg_k=${sgKOf(requestId)}`, {
@@ -1195,12 +1358,25 @@ export async function generateImage(credential, { prompt, model = 'auto', aspect
     return { images, texts }
   }
 
-  let out = await once(tier.model)
-  if (out.images.length === 0 && typeof tier.fallback === 'string') {
-    out = await once(tier.fallback)
+  const isAuto = entry.code === 'auto'
+  let out
+  let firstError
+  try {
+    out = await once(IMAGE_WIRE_MODEL, entry.code)
+  } catch (error) {
+    if (!isAuto || error instanceof AccioDeniedError || signal?.aborted === true) throw error
+    firstError = error
+  }
+  // 只有「自动」才回退（不承诺固定底层模型）；回退请求不带 media_model_code。
+  if (isAuto && (out === undefined || out.images.length === 0)) {
+    try {
+      out = await once(IMAGE_FALLBACK_WIRE_MODEL, undefined)
+    } catch (error) {
+      throw firstError ?? error
+    }
   }
   if (out.images.length === 0) {
-    throw new Error(`accio: 模型没有出图（${out.texts.join(' ').slice(0, 200) || '空响应'}）`)
+    throw new Error(`accio: ${entry.name} 没有出图（${out.texts.join(' ').slice(0, 200) || '空响应'}）`)
   }
   return out.images
 }
@@ -1208,7 +1384,10 @@ export async function generateImage(credential, { prompt, model = 'auto', aspect
 /** 生视频：先 route 决策模型，再提交任务。返回 `{taskId, model}`。 */
 export async function submitVideo(credential, { prompt, mode = 't2v', tier = 'video_auto', duration, resolution, ratio, imageUrls, signal }) {
   if (typeof prompt !== 'string' || prompt.trim() === '') throw new Error('accio: 生视频需要 prompt')
-  const mediaModelCode = VIDEO_MODELS[String(tier)]?.code ?? 'video_auto'
+  // 目录里还没收录的新 `video_*` code 原样透传给 route，由服务端决策。
+  const rawTier = String(tier ?? '').trim()
+  const mediaModelCode = resolveMedia(rawTier, credential, 'video')?.code
+    ?? (/^video_[a-z0-9_]+$/i.test(rawTier) ? rawTier : 'video_auto')
   const post = async (path, body) => {
     const res = await fetchWithRetry(
       () => gatewayFetch(`${GATEWAY}${path}`, {
@@ -1363,7 +1542,7 @@ const imageRequestOf = (body) => {
  */
 async function chatVideo(credential, { body, signal, waitMs = Number(process.env.MAGPIE_ACCIO_VIDEO_WAIT_MS ?? 600_000) }) {
   const { prompt } = imageRequestOf(body)
-  const tier = VIDEO_MODELS[String(body?.model)] !== undefined ? String(body?.model) : 'video_standard'
+  const tier = resolveMedia(body?.model, credential, 'video')?.code ?? 'video_standard'
   const seconds = Number(body?.seconds ?? body?.duration)
   const size = typeof body?.size === 'string' ? body.size : ''
   const ratio = /^\d+:\d+$/.test(size) ? size : undefined
@@ -1412,7 +1591,7 @@ async function chatVideo(credential, { body, signal, waitMs = Number(process.env
 async function chatImage(credential, { body, signal }) {
   const { prompt, size, aspect } = imageRequestOf(body)
   if (process.env.MAGPIE_ACCIO_DEBUG === '1') console.error('[accio image]', JSON.stringify(body).slice(0, 1200))
-  const tier = IMAGE_MODELS[String(body?.model)] !== undefined ? String(body?.model) : 'standard'
+  const tier = resolveMedia(body?.model, credential, 'image')?.code ?? 'image_standard'
   const images = await generateImage(credential, { prompt, model: tier, size, aspect, signal })
   const id = `chatcmpl-accio-${Date.now().toString(36)}`
   const created = Math.floor(Date.now() / 1000)
@@ -1440,9 +1619,9 @@ async function chat(credential, { body: openaiBody, signal, renew }) {
   // magpie 的 `/v1/images/generations`、`/v1/videos` 只带 model，不带 modalities ——
   // 先按模型 id 认，再按 modalities 兜底（有些客户端走 chat 的形状）。
   const mediaSlug = String(openaiBody?.model ?? '')
-  const mediaTier = MEDIA_MODELS.find((m) => m.id === mediaSlug || slugOf(mediaSlug) === m.id)
-  if (mediaTier?.media === 'video') return chatVideo(credential, { body: { ...openaiBody, model: mediaTier.tier }, signal })
-  if (mediaTier?.media === 'image') return chatImage(credential, { body: { ...openaiBody, model: mediaTier.tier }, signal })
+  const mediaModel = mediaById(mediaSlug, credential)
+  if (mediaModel?.media === 'video') return chatVideo(credential, { body: { ...openaiBody, model: mediaModel.code }, signal })
+  if (mediaModel?.media === 'image') return chatImage(credential, { body: { ...openaiBody, model: mediaModel.code }, signal })
   if (asksForVideo(openaiBody)) return chatVideo(credential, { body: openaiBody, signal })
   if (asksForImage(openaiBody)) return chatImage(credential, { body: openaiBody, signal })
   const slug = mediaSlug
@@ -1690,20 +1869,30 @@ const modelsOf = (table) => Object.fromEntries(table.map((m) => [slugOf(m.name) 
   tool_call: true,
 }]))
 
-/** 媒体档位的兜底条目（未登录时也把画图 / 画视频入口列出来）。 */
-const mediaModelsOf = () => Object.fromEntries(MEDIA_MODELS.map((media) => [media.id, {
-  name: media.name,
-  limit: { context: 4096, output: 1 },
-  tool_call: false,
-  capabilities: {
-    temperature: false,
-    reasoning: false,
-    attachment: media.media === 'video',
-    toolcall: false,
-    input: { text: true, image: media.media === 'video', audio: false, video: false, pdf: false },
-    output: { text: false, image: media.media === 'image', audio: false, video: media.media === 'video', pdf: false },
-  },
-}]))
+/**
+ * 媒体模型行。⚠️ `output.text: false` + `output.image/video`：magpie 据此只把它们
+ * 放进「图像 / 视频模型」区块，不混进对话模型列表。
+ */
+function mediaModelsOf(list = MEDIA_MODELS) {
+  return Object.fromEntries(list.map((media) => [media.id, {
+    name: `${mediaLabelOf(media)}${media.multiple !== undefined ? ` · x${media.multiple}` : ''}`,
+    limit: { context: 4096, output: 1 },
+    tool_call: false,
+    capabilities: {
+      temperature: false,
+      reasoning: false,
+      attachment: media.media === 'video',
+      toolcall: false,
+      input: { text: true, image: media.media === 'video', audio: false, video: false, pdf: false },
+      output: { text: false, image: media.media === 'image', audio: false, video: media.media === 'video', pdf: false },
+    },
+    options: {},
+    headers: {},
+    variants: {},
+    status: 'active',
+    release_date: '',
+  }]))
+}
 
 /**
  * 造一条渠道。
@@ -1716,19 +1905,11 @@ const mediaModelsOf = () => Object.fromEntries(MEDIA_MODELS.map((media) => [medi
  * 媒体档位（画图 / 画视频）也作为模型列出来 —— magpie 只会把目录里声明了
  * `output.image` / `output.video` 的模型给出图、出视频入口。
  *
- * ⚠️ 这些不是对话模型：`code` 是档位（`image_standard` 之类），上行由
- * `chatImage` / `chatVideo` 换成网关模型名，**不要**塞进 slug→modelCode 索引。
+ * ⚠️ 这些不是对话模型：`code` 是媒体目录的 `mediaModelCode`（`image_standard`
+ * 之类），上行由 `chatImage` / `chatVideo` 处理，**不要**塞进 slug→modelCode 索引。
+ * 这里是兜底表；登录后 `catalog()` 会用 `/api/media/catalog` 的实时目录覆盖。
  */
-export const MEDIA_MODELS = [
-  { id: 'image-auto', name: IMAGE_MODELS.auto.name, media: 'image', tier: 'auto' },
-  { id: 'image-standard', name: IMAGE_MODELS.standard.name, media: 'image', tier: 'standard' },
-  { id: 'image-pro', name: IMAGE_MODELS.pro.name, media: 'image', tier: 'pro' },
-  { id: 'image-ultra', name: IMAGE_MODELS.ultra.name, media: 'image', tier: 'ultra' },
-  { id: 'video-auto', name: VIDEO_MODELS.video_auto.name, media: 'video', tier: 'video_auto' },
-  { id: 'video-standard', name: VIDEO_MODELS.video_standard.name, media: 'video', tier: 'video_standard' },
-  { id: 'video-pro', name: VIDEO_MODELS.video_pro.name, media: 'video', tier: 'video_pro' },
-  { id: 'video-ultra', name: VIDEO_MODELS.video_ultra.name, media: 'video', tier: 'video_ultra' },
-]
+export const MEDIA_MODELS = [...IMAGE_FALLBACK, ...VIDEO_FALLBACK]
 
 function makeChannel({ id, displayName, site, fallbackTable }) {
   return {

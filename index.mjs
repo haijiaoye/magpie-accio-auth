@@ -544,10 +544,12 @@ function makePlugin({
               const rawUrl = typeof request === 'string' ? request : (request?.url ?? '')
               const path = new URL(String(rawUrl) === '' ? 'http://accio.invalid/' : String(rawUrl), 'http://accio.invalid/').pathname
               if (path.includes('/images/')) {
+                // 模型 id 原样交给渠道解析（对外 id / 旧档位 / 目录 code 都认），不在这里折叠档位。
                 const images = await channel.generateImage(credential, {
                   prompt: typeof body?.prompt === 'string' ? body.prompt : '',
-                  model: /pro|ultra/.test(model) ? 'pro' : 'standard',
+                  model,
                   size: typeof body?.size === 'string' ? body.size : undefined,
+                  aspect: typeof body?.aspect_ratio === 'string' ? body.aspect_ratio : undefined,
                   signal: init?.signal,
                 })
                 return Response.json({
