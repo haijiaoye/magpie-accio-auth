@@ -569,9 +569,17 @@ function makePlugin({
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error)
               const denied = error?.code === 'PERMISSION_DENIED'
+              const risk = error?.code === 'CONTENT_RISK_REJECTED'
               return Response.json(
-                { error: { type: denied ? 'permission_error' : 'provider_error', ...(denied ? { code: 'PERMISSION_DENIED' } : {}), message } },
-                { status: denied ? 403 : 502 },
+                {
+                  error: {
+                    type: denied ? 'permission_error' : risk ? 'invalid_request_error' : 'provider_error',
+                    ...(denied ? { code: 'PERMISSION_DENIED' } : {}),
+                    ...(risk ? { code: 'CONTENT_RISK_REJECTED' } : {}),
+                    message,
+                  },
+                },
+                { status: denied ? 403 : risk ? 400 : 502 },
               )
             }
           },

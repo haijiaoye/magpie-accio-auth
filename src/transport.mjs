@@ -151,6 +151,11 @@ export function http2Fetch(input, init = {}) {
       client.destroy()
       reject(signal?.aborted ? abortReasonOf(signal) : error)
     }
+  const finishResponse = () => {
+    streamClosed = true
+    cleanupAbort()
+    client.close()
+  }
     const failStream = (error) => {
       if (streamClosed) return
       streamClosed = true
@@ -168,7 +173,7 @@ export function http2Fetch(input, init = {}) {
       failStream(reason)
     }
 
-    client.once('error', (error) => {
+    client.on('error', (error) => {
       if (responseReceived) failStream(error)
       else rejectOnce(error)
     })
@@ -207,11 +212,7 @@ export function http2Fetch(input, init = {}) {
       const headers = responseHeadersOf(rawHeaders)
       if (method === 'HEAD' || [204, 205, 304].includes(status)) {
         request.resume()
-        request.once('end', () => {
-          streamClosed = true
-          cleanupAbort()
-          client.close()
-        })
+      request.once('end', finishResponse)
         resolve(new Response(null, { status, headers }))
         return
       }
@@ -219,21 +220,22 @@ export function http2Fetch(input, init = {}) {
         start(streamController) {
           controller = streamController
           request.on('data', (chunk) => {
-            streamController.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk))
+          // ⚠️ 消费方提前 cancel（例如流内错误帧让 SSE 解析器提前收尾）之后，
+          //    上游 data/end 仍可能到达：enqueue/close 已关闭的 controller 会抛
+          //    「Controller is already closed / Invalid state」，直接干掉插件宿主。
+          if (streamClosed) return
+          try { streamController.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)) } catch { /* 已被关闭 */ }
           })
           request.once('end', () => {
-            streamClosed = true
-            cleanupAbort()
-            streamController.close()
-            client.close()
+          if (streamClosed) return
+          finishResponse()
+          try { streamController.close() } catch { /* 已被关闭 */ }
           })
           if (signal?.aborted) onAbort()
         },
         cancel() {
-          streamClosed = true
-          cleanupAbort()
+        finishResponse()
           try { request.close(http2.constants.NGHTTP2_CANCEL) } catch { /* 已关闭 */ }
-          client.close()
         },
       })
       resolve(new Response(stream, { status, headers }))

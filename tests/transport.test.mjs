@@ -89,3 +89,27 @@ test('gatewayFetch 尊重宿主或测试替换过的 fetch', async () => {
     globalThis.fetch = originalFetch
   }
 })
+
+test('http2Fetch：消费方取消读取后上游结束，不会因重复关闭抛未捕获异常', async () => {
+  let serverStream
+  const server = http2.createServer()
+  server.on('stream', (stream) => {
+    serverStream = stream
+    stream.respond({ ':status': 200, 'content-type': 'text/event-stream' })
+    stream.write('data: first\n\n')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    const response = await http2Fetch(`http://127.0.0.1:${port}/stream`, { method: 'POST', body: '{}' })
+    const reader = response.body.getReader()
+    const first = await reader.read()
+    assert.equal(first.done, false)
+    await reader.cancel()
+    serverStream.end('data: second\n\n')
+    await new Promise((resolve) => setTimeout(resolve, 150))
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
+  }
+})

@@ -242,6 +242,25 @@ export class AccioDeniedError extends Error {
   }
 }
 
+/**
+ * 上游模型侧内容安全拒答（SSE 错误帧 `error_code=5022 content risk rejected`）。
+ *
+ * ⚠️ 与网关风控拦截页（`AccioDeniedError`）不是一回事，也不是配额/登录问题：
+ *    同账号其它模型照常、同一请求重试也可能通过。这里给 400 并提示换模型 /
+ *    精简内容，避免被客户端当成 502 网关故障反复重试。
+ */
+export class AccioContentRiskError extends Error {
+  constructor(detail = '') {
+    super(`accio: 上游内容安全审查拒答${detail === '' ? '' : `（${detail}）`}；不是账号被风控，可换用其它模型或精简对话内容后重试`)
+    this.name = 'AccioContentRiskError'
+    this.code = 'CONTENT_RISK_REJECTED'
+    this.status = 400
+  }
+}
+
+/** 流内/响应体里的内容安全拒答判据。 */
+const isContentRisk = (code, message) => code === '5022' || /content\s*risk\s*rejected/i.test(message)
+
 function throwIfGatewayDenied(response, action) {
   if (!isGatewayDenial(response.status, response.headers.get('content-type'))) return
   throw new AccioDeniedError(`accio: ${action}被网关拦截（HTTP ${response.status} HTML），疑似风控或账号受限；已停止续期和重试，请在官方客户端确认账号状态`)
@@ -990,6 +1009,7 @@ export async function* accioSseToOpenAi(body, { model, signal } = {}) {
       const code = String(frame.error_code ?? frame.errorCode ?? '')
       const message = String(frame.error_message ?? frame.errorMessage ?? '')
       const detail = [code === '' ? '' : `error_code=${code}`, message].filter((s) => s !== '').join(' ')
+      if (isContentRisk(code, message)) throw new AccioContentRiskError(detail)
       // 402 = 额度/认证失败（token 放错头的典型形态）；其余按通用上游错误
       throw new Error(`accio: ${code === '402' ? '额度或认证失败' : '上游返回错误帧'}（${detail}）`)
     }
@@ -1344,6 +1364,8 @@ export async function generateImage(credential, { prompt, model = 'auto', aspect
       try { frame = JSON.parse(body) } catch { continue }
       if (isErrorFrame(frame)) {
         const code = String(frame.error_code ?? frame.errorCode ?? '')
+        const message = String(frame.error_message ?? frame.errorMessage ?? '')
+        if (isContentRisk(code, message)) throw new AccioContentRiskError(`error_code=${code} ${message}`.trim())
         throw new Error(`accio: 生图失败（${code} ${frame.error_message ?? frame.errorMessage ?? ''}）`.trim())
       }
       for (const part of frame.content?.parts ?? []) {
@@ -1459,13 +1481,14 @@ export async function queryVideo(credential, taskId, { signal } = {}) {
 
 // ── chat ────────────────────────────────────────────────────────────────
 
-function sseResponse(generator) {
+function sseResponse(iterator, first) {
   const encoder = new TextEncoder()
-  const iterator = generator[Symbol.asyncIterator]()
+  let pending = first
   const stream = new ReadableStream({
     async pull(controller) {
       try {
-        const { value, done } = await iterator.next()
+        const { value, done } = pending !== undefined ? pending : await iterator.next()
+        pending = undefined
         if (done) controller.close()
         else controller.enqueue(encoder.encode(value))
       } catch (error) {
@@ -1480,6 +1503,21 @@ function sseResponse(generator) {
     status: 200,
     headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store' },
   })
+}
+
+/** 首帧之前就失败时的响应：内容安全拒答给 400（invalid_request_error），其余按 502。 */
+function chatErrorResponse(error) {
+  const message = error instanceof Error ? error.message : String(error)
+  if (error?.code === 'CONTENT_RISK_REJECTED') {
+    return Response.json(
+      { error: { type: 'invalid_request_error', code: 'CONTENT_RISK_REJECTED', message } },
+      { status: 400 },
+    )
+  }
+  return Response.json(
+    { error: { type: 'provider_error', message } },
+    { status: 502 },
+  )
 }
 
 /** HTTP 错误体的可读 detail（逐字保留服务端原文）。 */
@@ -1714,20 +1752,34 @@ async function chat(credential, { body: openaiBody, signal, renew }) {
   }
 
   if (payload.stream !== false && openaiBody?.stream !== false) {
-    return sseResponse(accioSseToOpenAi(response.body, { model: slug, signal }))
+    // 先看首帧再决定响应：上游错误帧在流开头就到达时，可以回 400（内容审核）
+    // 或 502，而不是先回 200 再断流。
+    const iterator = accioSseToOpenAi(response.body, { model: slug, signal })[Symbol.asyncIterator]()
+    let first
+    try {
+      first = await iterator.next()
+    } catch (error) {
+      return chatErrorResponse(error)
+    }
+    return sseResponse(iterator, first)
   }
   // 非流式：聚合成一个 chat.completion（上游只有流式端点，这里做汇聚）
   const parts = []
   let finish = 'stop'
   let usage
-  for await (const piece of accioSseToOpenAi(response.body, { model: slug, signal })) {
-    if (!piece.startsWith('data: ') || piece === 'data: [DONE]\n\n') continue
-    const chunk = JSON.parse(piece.slice(6))
-    const delta = chunk.choices?.[0]?.delta
-    if (typeof delta?.content === 'string') parts.push(delta.content)
-    if (Array.isArray(delta?.tool_calls)) (parts.toolCalls ??= []).push(...delta.tool_calls)
-    if (chunk.choices?.[0]?.finish_reason) finish = chunk.choices[0].finish_reason
-    if (chunk.usage) usage = chunk.usage
+  try {
+    for await (const piece of accioSseToOpenAi(response.body, { model: slug, signal })) {
+      if (!piece.startsWith('data: ') || piece === 'data: [DONE]\n\n') continue
+      const chunk = JSON.parse(piece.slice(6))
+      const delta = chunk.choices?.[0]?.delta
+      if (typeof delta?.content === 'string') parts.push(delta.content)
+      if (Array.isArray(delta?.tool_calls)) (parts.toolCalls ??= []).push(...delta.tool_calls)
+      if (chunk.choices?.[0]?.finish_reason) finish = chunk.choices[0].finish_reason
+      if (chunk.usage) usage = chunk.usage
+    }
+  } catch (error) {
+    if (error?.code === 'CONTENT_RISK_REJECTED') return chatErrorResponse(error)
+    throw error
   }
   const text = parts.filter((p) => typeof p === 'string').join('')
   const toolCalls = (parts.toolCalls ?? []).map((call, index) => ({
