@@ -246,12 +246,12 @@ export class AccioDeniedError extends Error {
  * 上游模型侧内容安全拒答（SSE 错误帧 `error_code=5022 content risk rejected`）。
  *
  * ⚠️ 与网关风控拦截页（`AccioDeniedError`）不是一回事，也不是配额/登录问题：
- *    同账号其它模型照常、同一请求重试也可能通过。这里给 400 并提示换模型 /
- *    精简内容，避免被客户端当成 502 网关故障反复重试。
+ *    同账号最小请求可正常应答；Codex 会重复携带触发审核的会话历史。这里给
+ *    400 并提示新建会话 / 减少上下文，避免被当成 502 网关故障反复重试。
  */
 export class AccioContentRiskError extends Error {
   constructor(detail = '') {
-    super(`accio: 上游内容安全审查拒答${detail === '' ? '' : `（${detail}）`}；不是账号被风控，可换用其它模型或精简对话内容后重试`)
+    super(`accio: 上游内容安全审查拒答${detail === '' ? '' : `（${detail}）`}；不是账号被风控，请新建会话继续，或减少历史消息、工具输出后重试`)
     this.name = 'AccioContentRiskError'
     this.code = 'CONTENT_RISK_REJECTED'
     this.status = 400

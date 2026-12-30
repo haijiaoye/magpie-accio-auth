@@ -22,6 +22,7 @@ test('流内 5022 content risk rejected → 400 invalid_request_error，并提�
     assert.equal(json.error.code, 'CONTENT_RISK_REJECTED')
     assert.match(json.error.message, /5022/)
     assert.match(json.error.message, /不是账号被风控/)
+    assert.match(json.error.message, /新建会话/)
   } finally {
     globalThis.fetch = real
   }
